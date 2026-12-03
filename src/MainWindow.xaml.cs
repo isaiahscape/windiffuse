@@ -571,7 +571,7 @@ namespace DiffuseWindows
             _settings.PreserveAfterPause = PreservePauseToggle.IsOn;
 
             _settings.WallpaperLyricsEnabled = WallpaperLyricsToggle.IsOn;
-            _settings.LyricsProvider = ComboTag(LyricsSourceCombo, "lrclib");
+            _settings.LyricsProvider = ComboTag(LyricsSourceCombo, "lyricsplus");
             _settings.WallpaperLyricsSize = (float)LyricsSizeSlider.Value;
             _settings.WallpaperLyricsPosition = (float)LyricsPositionSlider.Value;
             _settings.WallpaperLyricsOpacity = (float)LyricsOpacitySlider.Value;

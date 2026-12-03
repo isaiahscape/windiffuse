@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -20,12 +21,13 @@ namespace DiffuseWindows
 
     internal static class LyricsProviders
     {
+        public const string LyricsPlus = "lyricsplus";
         public const string LrcLib = "lrclib";
         public const string NetEase = "netease";
         public const string QqMusic = "qqmusic";
-        public const string Default = LrcLib;
+        public const string Default = LyricsPlus;
 
-        public static readonly string[] All = { LrcLib, NetEase, QqMusic };
+        public static readonly string[] All = { LyricsPlus, LrcLib, NetEase, QqMusic };
 
         public static string FromKey(string key)
         {
@@ -40,16 +42,17 @@ namespace DiffuseWindows
         {
             switch (FromKey(key))
             {
+                case LrcLib: return "LRCLIB";
                 case NetEase: return "NetEase";
                 case QqMusic: return "QQ Music";
-                default: return "LRCLIB";
+                default: return "LyricsPlus";
             }
         }
     }
 
     /// <summary>
-    /// Fetches synced lyrics from LRCLIB, NetEase Cloud Music and QQ Music.
-    /// Port of the Android LyricsRepository.
+    /// Fetches synced lyrics from LyricsPlus, LRCLIB, NetEase Cloud Music and QQ Music.
+    /// Port of the Android LyricsRepository (LyricsPlus added on Windows).
     /// </summary>
     internal sealed class LyricsRepository : IDisposable
     {
@@ -65,6 +68,12 @@ namespace DiffuseWindows
             @"\s*[:：]",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex NumericEntity = new Regex(@"&#(\d+);", RegexOptions.Compiled);
+        // LyricsPlus parses QQ Music credit lines ("混音工程：杨大纬") as voice tags, so the role lands in
+        // metadata.agents and the person's name becomes a lyric line. Matches such role names.
+        private static readonly Regex CreditRole = new Regex(
+            @"(词|曲|编|录音|混音|母带|和声|合声|吉他|贝斯|鼓|弦|键盘|钢琴|制作|监制|策划|统筹|企划|出品|发行|版权|配唱|人声|" +
+            @"lyricist|lyrics by|composer|composed|arranger|arranged|producer|produced|mixed|mixing|mastered|mastering|recorded|recording|engineer)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private const string UaDefault = "DiffuseWindows/1.3";
         private const string UaBrowser = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
@@ -73,6 +82,18 @@ namespace DiffuseWindows
         private const long MaxDurationDiffMs = 20000;
         private const int MaxCandidates = 3;
         private const int MaxCacheEntries = 64;
+        private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(7);
+        // LyricsPlus races several upstream sources on a cache miss (8 s per source server-side).
+        private static readonly TimeSpan LyricsPlusRequestTimeout = TimeSpan.FromSeconds(12);
+
+        // Public LyricsPlus instances (same list YouLy+ uses), tried in order until one answers.
+        private static readonly string[] LyricsPlusServers =
+        {
+            "https://lyricsplus.binimum.org",
+            "https://lyricsplus.prjktla.my.id",
+            "https://lyricsplus.prjktla.workers.dev"
+        };
+        private static int _lyricsPlusServerIndex;
 
         private readonly HttpClient _http;
         private readonly object _cacheLock = new object();
@@ -81,7 +102,8 @@ namespace DiffuseWindows
 
         public LyricsRepository()
         {
-            _http = new HttpClient { Timeout = TimeSpan.FromSeconds(7) };
+            // Per-request timeouts are applied in SendGetAsync.
+            _http = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
         }
 
         public void Dispose()
@@ -148,8 +170,246 @@ namespace DiffuseWindows
             {
                 case LyricsProviders.NetEase: return FetchFromNeteaseAsync(title, artist, durationMs, ct);
                 case LyricsProviders.QqMusic: return FetchFromQqMusicAsync(title, artist, durationMs, ct);
-                default: return FetchFromLrcLibAsync(title, artist, album, durationMs, ct);
+                case LyricsProviders.LrcLib: return FetchFromLrcLibAsync(title, artist, album, durationMs, ct);
+                default: return FetchFromLyricsPlusAsync(title, artist, album, durationMs, ct);
             }
+        }
+
+        // region LyricsPlus (https://github.com/ibratabian17/LyricsPlus)
+
+        private async Task<LyricsLookupResult> FetchFromLyricsPlusAsync(string title, string artist, string album, long durationMs, CancellationToken ct)
+        {
+            if (artist.Length == 0) return null; // the API needs both title and artist
+            var q = new StringBuilder();
+            q.Append("title=").Append(Uri.EscapeDataString(title));
+            q.Append("&artist=").Append(Uri.EscapeDataString(artist));
+            if (album.Length > 0) q.Append("&album=").Append(Uri.EscapeDataString(album));
+            if (durationMs > 1000) q.Append("&duration=").Append((durationMs / 1000.0).ToString("0.###", CultureInfo.InvariantCulture));
+            string query = q.ToString();
+
+            int startIndex = Volatile.Read(ref _lyricsPlusServerIndex);
+            for (int attempt = 0; attempt < LyricsPlusServers.Length; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                int index = (startIndex + attempt) % LyricsPlusServers.Length;
+                HttpResult resp = await SendGetAsync(LyricsPlusServers[index] + "/v2/lyrics/get?" + query,
+                    UaDefault, null, LyricsPlusRequestTimeout, ct).ConfigureAwait(false);
+                bool jsonBody = resp.Body != null && resp.Body.TrimStart().StartsWith("{", StringComparison.Ordinal);
+                if (resp.Status == 200 && jsonBody)
+                {
+                    Volatile.Write(ref _lyricsPlusServerIndex, index);
+                    using (JsonDocument doc = JsonDocument.Parse(resp.Body))
+                    {
+                        return ParseLyricsPlusV2(doc.RootElement, title);
+                    }
+                }
+                if (resp.Status == 404 && jsonBody)
+                {
+                    // The server answered and searched its sources: a real miss, not an outage.
+                    Volatile.Write(ref _lyricsPlusServerIndex, index);
+                    return null;
+                }
+                AppLogger.Info("LyricsPlus server " + LyricsPlusServers[index] + " unavailable (" +
+                    (resp.Status == 0 ? "no response" : "HTTP " + resp.Status) + ")");
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Parses a LyricsPlus V2 payload. "Word"/"syllable" payloads carry per-syllable timing in
+        /// <c>syllabus</c>; syllables flagged <c>isBackground</c> become the line's background vocal.
+        /// </summary>
+        internal static LyricsLookupResult ParseLyricsPlusV2(JsonElement root, string title)
+        {
+            JsonElement lyrics;
+            if (!TryGetArray(root, "lyrics", out lyrics)) return null;
+            string type = GetString(root, "type");
+            bool plain = string.Equals(type, "None", StringComparison.OrdinalIgnoreCase);
+
+            var lines = new List<LyricsLine>();
+            bool anyTimed = false;
+            foreach (JsonElement item in lyrics.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) continue;
+                long lineStart = GetLong(item, "time");
+                long lineEnd = lineStart + Math.Max(0, GetLong(item, "duration"));
+                if (lineStart > 0) anyTimed = true;
+                string singer = null;
+                JsonElement element;
+                if (TryGetObject(item, "element", out element))
+                {
+                    singer = GetString(element, "singer");
+                    if (singer.Length == 0) singer = null;
+                }
+
+                var mainSyllables = new List<JsonElement>();
+                var bgSyllables = new List<JsonElement>();
+                JsonElement syllabus;
+                if (!plain && TryGetArray(item, "syllabus", out syllabus))
+                {
+                    foreach (JsonElement s in syllabus.EnumerateArray())
+                    {
+                        if (s.ValueKind != JsonValueKind.Object) continue;
+                        JsonElement bgFlag;
+                        bool isBg = s.TryGetProperty("isBackground", out bgFlag) && bgFlag.ValueKind == JsonValueKind.True;
+                        (isBg ? bgSyllables : mainSyllables).Add(s);
+                    }
+                }
+
+                LyricsLine line;
+                if (mainSyllables.Count == 0 && bgSyllables.Count == 0)
+                {
+                    string text = GetString(item, "text").Trim();
+                    if (text.Length == 0) continue;
+                    line = new LyricsLine { Timestamp = lineStart, Text = text, EndTimestamp = lineEnd };
+                }
+                else
+                {
+                    List<LyricsWord> words, bgWords;
+                    string text = BuildSyllableText(mainSyllables, false, out words);
+                    string bgText = BuildSyllableText(bgSyllables, true, out bgWords);
+                    if (text.Length == 0)
+                    {
+                        // A background-only line: show it as the main text.
+                        if (bgText.Length == 0) continue;
+                        text = bgText;
+                        words = bgWords;
+                        bgText = "";
+                        bgWords = new List<LyricsWord>();
+                    }
+                    long wordsEnd = lineEnd;
+                    foreach (LyricsWord w in words) wordsEnd = Math.Max(wordsEnd, w.EndTimeMs);
+                    long bgStart = lineStart, bgEnd = lineStart;
+                    if (bgWords.Count > 0)
+                    {
+                        bgStart = long.MaxValue;
+                        foreach (LyricsWord w in bgWords)
+                        {
+                            bgStart = Math.Min(bgStart, w.StartTimeMs);
+                            bgEnd = Math.Max(bgEnd, w.EndTimeMs);
+                        }
+                    }
+                    line = new LyricsLine
+                    {
+                        Timestamp = words.Count > 0 ? Math.Min(lineStart, words[0].StartTimeMs) : lineStart,
+                        Text = text,
+                        EndTimestamp = Math.Max(wordsEnd, bgEnd),
+                        Words = words,
+                        Background = bgText.Length > 0 ? bgText : null,
+                        BackgroundTimestamp = bgStart,
+                        BackgroundEndTimestamp = bgEnd,
+                        BackgroundWords = bgWords
+                    };
+                }
+                line.Agent = singer;
+                lines.Add(line);
+            }
+
+            lines = CleanLyrics(DropLeadingCreditAgents(lines, ReadLyricsPlusAgents(root)), title);
+            if (lines.Count == 0) return null;
+            bool synced = !plain && anyTimed;
+            if (!synced)
+            {
+                foreach (LyricsLine l in lines)
+                {
+                    l.Words.Clear();
+                    l.BackgroundWords.Clear();
+                }
+            }
+            else
+            {
+                lines = lines.OrderBy(l => l.Timestamp).ToList(); // stable
+            }
+            return new LyricsLookupResult { Lines = lines, IsSynced = synced, HasWordTiming = synced && HasWordTiming(lines) };
+        }
+
+        /// <summary>Maps agent alias ("v1") to its display name from <c>metadata.agents</c>.</summary>
+        private static Dictionary<string, string> ReadLyricsPlusAgents(JsonElement root)
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            JsonElement metadata, agents;
+            if (!TryGetObject(root, "metadata", out metadata) || !TryGetObject(metadata, "agents", out agents)) return map;
+            foreach (JsonProperty p in agents.EnumerateObject())
+            {
+                if (p.Value.ValueKind != JsonValueKind.Object) continue;
+                string alias = GetString(p.Value, "alias");
+                if (alias.Length == 0) alias = p.Name;
+                map[alias] = GetString(p.Value, "name");
+            }
+            return map;
+        }
+
+        /// <summary>
+        /// Drops the leading lines that each introduce a new agent whose name is a credit role
+        /// (see <see cref="CreditRole"/>). Stops at the first line that is real lyrics.
+        /// </summary>
+        private static List<LyricsLine> DropLeadingCreditAgents(List<LyricsLine> lines, Dictionary<string, string> agents)
+        {
+            if (agents.Count == 0) return lines;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int skip = 0;
+            while (skip < lines.Count)
+            {
+                string agent = lines[skip].Agent;
+                string name;
+                if (agent == null || seen.Contains(agent) || !agents.TryGetValue(agent, out name) || !CreditRole.IsMatch(name)) break;
+                seen.Add(agent);
+                skip++;
+            }
+            return skip == 0 ? lines : lines.GetRange(skip, lines.Count - skip);
+        }
+
+        /// <summary>
+        /// Concatenates syllable texts (which carry their own separating spaces) and returns word
+        /// ranges covering only the glyphs. Background text loses its wrapping parentheses and gets
+        /// a capitalised first letter, matching how the other parsers present background vocals.
+        /// </summary>
+        private static string BuildSyllableText(List<JsonElement> syllables, bool background, out List<LyricsWord> words)
+        {
+            words = new List<LyricsWord>();
+            var sb = new StringBuilder();
+            var raw = new List<LyricsWord>();
+            foreach (JsonElement s in syllables)
+            {
+                string chunk = GetString(s, "text");
+                if (chunk.Length == 0) continue;
+                if (background && sb.Length > 0 && !char.IsWhiteSpace(sb[sb.Length - 1]) && !char.IsWhiteSpace(chunk[0]) &&
+                    chunk[0] == '(')
+                {
+                    sb.Append(' '); // separate consecutive "(…)" groups
+                }
+                int chunkStart = sb.Length;
+                sb.Append(chunk);
+                if (string.IsNullOrWhiteSpace(chunk)) continue;
+                int leadingWs = chunk.Length - chunk.TrimStart().Length;
+                int trailingWs = chunk.Length - chunk.TrimEnd().Length;
+                long start = GetLong(s, "time");
+                long end = Math.Max(start + GetLong(s, "duration"), start + 80);
+                raw.Add(new LyricsWord(start, end, chunkStart + leadingWs, sb.Length - trailingWs));
+            }
+
+            string full = sb.ToString();
+            int lead = full.Length - full.TrimStart().Length;
+            string text = full.Trim();
+            if (background && text.Length >= 2 && text[0] == '(' && text[text.Length - 1] == ')')
+            {
+                text = text.Substring(1, text.Length - 2);
+                int innerLead = text.Length - text.TrimStart().Length;
+                text = text.Trim();
+                lead += 1 + innerLead;
+            }
+            if (text.Length == 0) return "";
+            if (background && char.IsLower(text[0]))
+            {
+                text = char.ToUpper(text[0], CultureInfo.CurrentCulture) + text.Substring(1);
+            }
+            foreach (LyricsWord w in raw)
+            {
+                int s = Math.Max(0, Math.Min(text.Length, w.StartOffset - lead));
+                int e = Math.Max(0, Math.Min(text.Length, w.EndOffset - lead));
+                if (e > s) words.Add(w.WithOffsets(s, e));
+            }
+            return text;
         }
 
         // region LRCLIB
@@ -561,29 +821,42 @@ namespace DiffuseWindows
             return false;
         }
 
+        private struct HttpResult
+        {
+            public int Status; // 0 = no response (network error or timeout)
+            public string Body;
+        }
+
         private async Task<string> HttpGetStringAsync(string url, string userAgent, string referer, CancellationToken ct)
         {
+            HttpResult resp = await SendGetAsync(url, userAgent, referer, DefaultRequestTimeout, ct).ConfigureAwait(false);
+            return resp.Status >= 200 && resp.Status < 300 ? resp.Body : null;
+        }
+
+        private async Task<HttpResult> SendGetAsync(string url, string userAgent, string referer, TimeSpan timeout, CancellationToken ct)
+        {
             using (var req = new HttpRequestMessage(HttpMethod.Get, url))
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 req.Headers.TryAddWithoutValidation("User-Agent", userAgent);
                 if (referer != null) req.Headers.TryAddWithoutValidation("Referer", referer);
+                timeoutCts.CancelAfter(timeout);
                 try
                 {
-                    using (HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false))
+                    using (HttpResponseMessage resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false))
                     {
-                        if (!resp.IsSuccessStatusCode) return null;
-                        byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-                        return Encoding.UTF8.GetString(bytes);
+                        byte[] bytes = await resp.Content.ReadAsByteArrayAsync(timeoutCts.Token).ConfigureAwait(false);
+                        return new HttpResult { Status = (int)resp.StatusCode, Body = Encoding.UTF8.GetString(bytes) };
                     }
                 }
                 catch (OperationCanceledException)
                 {
                     if (ct.IsCancellationRequested) throw;
-                    return null; // HttpClient timeout
+                    return new HttpResult(); // request timeout
                 }
                 catch (HttpRequestException)
                 {
-                    return null;
+                    return new HttpResult();
                 }
             }
         }

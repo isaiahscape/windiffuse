@@ -33,7 +33,7 @@ namespace DiffuseWindows
         [DataMember] public bool AttachToDesktop = true;
         [DataMember] public bool StartupConfigured = false;
 
-        [DataMember] public string LyricsProvider = "lrclib";
+        [DataMember] public string LyricsProvider = "lyricsplus";
         [DataMember] public bool WallpaperLyricsEnabled = false;
         [DataMember] public float WallpaperLyricsSize = 24f;
         [DataMember] public float WallpaperLyricsPosition = 0.5f;
@@ -53,7 +53,7 @@ namespace DiffuseWindows
         [OnDeserializing]
         private void OnDeserializing(StreamingContext context)
         {
-            LyricsProvider = "lrclib";
+            LyricsProvider = "lyricsplus";
             WallpaperLyricsEnabled = false;
             WallpaperLyricsSize = 24f;
             WallpaperLyricsPosition = 0.5f;

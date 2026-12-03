@@ -331,6 +331,7 @@
                                     <TextBlock Text="Other sources are tried as fallback" FontSize="11.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 </StackPanel>
                                 <ComboBox x:Name="LyricsSourceCombo" Grid.Column="1" HorizontalAlignment="Stretch">
+                                    <ComboBoxItem Content="LyricsPlus" Tag="lyricsplus" />
                                     <ComboBoxItem Content="LRCLIB" Tag="lrclib" />
                                     <ComboBoxItem Content="NetEase Cloud Music" Tag="netease" />
                                     <ComboBoxItem Content="QQ Music" Tag="qqmusic" />
