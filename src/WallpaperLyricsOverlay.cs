@@ -1,0 +1,888 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.Runtime.InteropServices;
+using Vortice.D3DCompiler;
+using Vortice.Direct3D;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
+using Vortice.Mathematics;
+using Color = System.Drawing.Color;
+using Vector4 = System.Numerics.Vector4;
+
+namespace DiffuseWindows
+{
+    /// <summary>Visual settings for the wallpaper lyrics overlay.</summary>
+    public sealed class WallpaperLyricsStyle
+    {
+        public bool Enabled;
+        /// <summary>Text size in 1080p-relative units (scaled with the monitor's shorter side).</summary>
+        public float TextSize = 24f;
+        /// <summary>sRGB color the white line textures are tinted with.</summary>
+        public Color Color = Color.White;
+        public float Opacity = 1f;
+        /// <summary>Vertical center of the active line, 0 = top of the screen, 1 = bottom.</summary>
+        public float VerticalPosition = 0.5f;
+        public string Alignment = "center";
+        /// <summary>Number of lines shown before and after the active one.</summary>
+        public int ContextLines = 1;
+        public bool WordSweep = true;
+        public bool Shadow = true;
+        public bool Bold = true;
+        public bool HideWhenPaused;
+
+        public static WallpaperLyricsStyle FromSettings(AppSettings s, Color paletteColor)
+        {
+            return new WallpaperLyricsStyle
+            {
+                Enabled = s.WallpaperLyricsEnabled,
+                TextSize = s.WallpaperLyricsSize,
+                Color = s.WallpaperLyricsMatchPalette ? paletteColor : Color.White,
+                Opacity = s.WallpaperLyricsOpacity,
+                VerticalPosition = s.WallpaperLyricsPosition,
+                Alignment = s.WallpaperLyricsAlignment,
+                ContextLines = s.WallpaperLyricsContextLines,
+                WordSweep = s.WallpaperLyricsWordSweep,
+                Shadow = s.WallpaperLyricsShadow,
+                Bold = s.WallpaperLyricsBold,
+                HideWhenPaused = s.WallpaperLyricsHideWhenPaused
+            };
+        }
+
+        public bool SameAs(WallpaperLyricsStyle o)
+        {
+            return o != null &&
+                   Enabled == o.Enabled &&
+                   TextSize == o.TextSize &&
+                   Color.ToArgb() == o.Color.ToArgb() &&
+                   Opacity == o.Opacity &&
+                   VerticalPosition == o.VerticalPosition &&
+                   Alignment == o.Alignment &&
+                   ContextLines == o.ContextLines &&
+                   WordSweep == o.WordSweep &&
+                   Shadow == o.Shadow &&
+                   Bold == o.Bold &&
+                   HideWhenPaused == o.HideWhenPaused;
+        }
+    }
+
+    /// <summary>
+    /// Draws synced lyrics on top of the wallpaper. Each line is laid out once with GDI+ into a
+    /// premultiplied white texture (text + soft shadow); per frame the textures are only tinted,
+    /// faded, scrolled and clipped for the word-by-word sweep. Port of the Android overlay.
+    ///
+    /// All methods must be called on the renderer's thread.
+    /// </summary>
+    internal sealed class WallpaperLyricsOverlay : IDisposable
+    {
+        private const long LookaheadMs = 150;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SpriteParams
+        {
+            public Vector4 Dst;     // x, y, w, h in pixels (y-down)
+            public Vector4 Uv;      // u0, v0, u1, v1
+            public Vector4 Tint;    // premultiplied rgba
+            public float ScreenW;
+            public float ScreenH;
+            public float RgbScale;
+            public float Pad;
+        }
+
+        private const string SpriteVsHlsl = @"
+cbuffer SpriteParams : register(b0) {
+    float4 u_dst;
+    float4 u_uv;
+    float4 u_tint;
+    float2 u_screen;
+    float  u_rgbScale;
+    float  _pad;
+};
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+VSOut main(uint id : SV_VertexID) {
+    VSOut o;
+    float2 corner = float2(id & 1, id >> 1);
+    float2 px = u_dst.xy + corner * u_dst.zw;
+    o.pos = float4(px.x / u_screen.x * 2.0 - 1.0, 1.0 - px.y / u_screen.y * 2.0, 0.0, 1.0);
+    o.uv = lerp(u_uv.xy, u_uv.zw, corner);
+    return o;
+}";
+
+        private const string SpritePsHlsl = @"
+cbuffer SpriteParams : register(b0) {
+    float4 u_dst;
+    float4 u_uv;
+    float4 u_tint;
+    float2 u_screen;
+    float  u_rgbScale;
+    float  _pad;
+};
+Texture2D tex0 : register(t0);
+SamplerState samp0 : register(s0);
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float4 c = tex0.Sample(samp0, uv) * u_tint;
+    c.rgb *= u_rgbScale;
+    return c;
+}";
+
+        private sealed class Segment
+        {
+            public float Left, Right;
+            public long StartMs, EndMs;
+        }
+
+        private sealed class Row
+        {
+            public float Top, Bottom, Left, Right;
+            public List<Segment> Segments = new List<Segment>();
+        }
+
+        private sealed class LineTexture : IDisposable
+        {
+            public ID3D11Texture2D Texture;
+            public ID3D11ShaderResourceView Srv;
+            public int Width;
+            public int Height;
+            public List<Row> Rows = new List<Row>();
+
+            public void Dispose()
+            {
+                if (Srv != null) { Srv.Dispose(); Srv = null; }
+                if (Texture != null) { Texture.Dispose(); Texture = null; }
+            }
+        }
+
+        private readonly ID3D11Device _device;
+        private readonly ID3D11DeviceContext _context;
+        private ID3D11VertexShader _vs;
+        private ID3D11PixelShader _ps;
+        private ID3D11Buffer _cb;
+        private ID3D11BlendState _blend;
+        private ID3D11SamplerState _sampler;
+
+        private List<LyricsLine> _lines = new List<LyricsLine>();
+        private WallpaperLyricsStyle _style = new WallpaperLyricsStyle();
+        private MediaTimelineSnapshot _timeline = new MediaTimelineSnapshot();
+
+        private readonly Dictionary<int, LineTexture> _textures = new Dictionary<int, LineTexture>();
+        private readonly Dictionary<int, float> _lineAlpha = new Dictionary<int, float>();
+        private string _layoutKey = "";
+        private int _anchorIndex = -1;
+        private float _scrollOffset;
+        private float _visibility;
+
+        public WallpaperLyricsOverlay(ID3D11Device device, ID3D11DeviceContext context)
+        {
+            _device = device;
+            _context = context;
+
+            ReadOnlyMemory<byte> vsCode = Compiler.Compile(SpriteVsHlsl, "main", "LyricsVS.hlsl", "vs_4_0");
+            _vs = _device.CreateVertexShader(vsCode.Span);
+            ReadOnlyMemory<byte> psCode = Compiler.Compile(SpritePsHlsl, "main", "LyricsPS.hlsl", "ps_4_0");
+            _ps = _device.CreatePixelShader(psCode.Span);
+            _cb = _device.CreateBuffer(new BufferDescription((uint)Marshal.SizeOf<SpriteParams>(), BindFlags.ConstantBuffer, ResourceUsage.Default));
+            _blend = _device.CreateBlendState(new BlendDescription(Blend.One, Blend.InverseSourceAlpha));
+            _sampler = _device.CreateSamplerState(new SamplerDescription
+            {
+                Filter = Vortice.Direct3D11.Filter.MinMagMipLinear,
+                AddressU = TextureAddressMode.Clamp,
+                AddressV = TextureAddressMode.Clamp,
+                AddressW = TextureAddressMode.Clamp,
+                MaxLOD = float.MaxValue
+            });
+        }
+
+        public bool IsActive
+        {
+            get { return _style.Enabled && _lines.Count > 0; }
+        }
+
+        public void SetLyrics(List<LyricsLine> lines)
+        {
+            _lines = lines ?? new List<LyricsLine>();
+            ClearTextures();
+            _lineAlpha.Clear();
+            _anchorIndex = -1;
+            _scrollOffset = 0f;
+        }
+
+        public void SetStyle(WallpaperLyricsStyle style)
+        {
+            _style = style ?? new WallpaperLyricsStyle();
+            if (!_style.Enabled) ClearTextures();
+        }
+
+        public void SetPlayback(MediaTimelineSnapshot timeline)
+        {
+            _timeline = timeline ?? new MediaTimelineSnapshot();
+        }
+
+        /// <summary>Draws onto <paramref name="rtv"/>, blending over the already rendered wallpaper.</summary>
+        public void Render(ID3D11RenderTargetView rtv, int screenWidth, int screenHeight, float delta, bool hdr, float hdrPaperWhite)
+        {
+            if (!_style.Enabled || _lines.Count == 0 || screenWidth <= 0 || screenHeight <= 0)
+            {
+                _visibility = 0f;
+                return;
+            }
+
+            float frameAlpha = 1f - (float)Math.Pow(1.0 - 0.12, delta * 60.0);
+            bool wantVisible = !(_style.HideWhenPaused && !_timeline.IsPlaying);
+            _visibility += ((wantVisible ? 1f : 0f) - _visibility) * frameAlpha;
+            if (_visibility < 0.01f) return;
+
+            float scale = Math.Min(screenWidth, screenHeight) / 1080f;
+            float textPx = Math.Max(10f, _style.TextSize * 2f * scale);
+            float margin = Math.Max(textPx, screenWidth * 0.05f);
+            int maxWidth = (int)Math.Max(1f, Math.Min(screenWidth - 2f * margin, textPx * 30f));
+            string key = maxWidth + "|" + textPx + "|" + _style.Bold + "|" + _style.Alignment + "|" + _style.Shadow;
+            if (key != _layoutKey)
+            {
+                ClearTextures();
+                _layoutKey = key;
+            }
+
+            long position = CurrentPositionMs();
+            int active = -1;
+            for (int i = _lines.Count - 1; i >= 0; i--)
+            {
+                if (_lines[i].Timestamp <= position) { active = i; break; }
+            }
+            int anchor = Math.Max(0, active);
+            float gap = textPx * 0.35f;
+
+            if (anchor != _anchorIndex)
+            {
+                int previous = _anchorIndex;
+                _anchorIndex = anchor;
+                if (previous >= 0 && Math.Abs(previous - anchor) <= 2)
+                {
+                    _scrollOffset += DistanceBetween(previous, anchor, textPx, maxWidth, gap);
+                }
+                else
+                {
+                    _scrollOffset = 0f;
+                }
+            }
+            _scrollOffset += (0f - _scrollOffset) * (1f - (float)Math.Pow(1.0 - 0.14, delta * 60.0));
+            if (Math.Abs(_scrollOffset) < 0.5f) _scrollOffset = 0f;
+
+            bool highlightActive = active >= 0 && !IsInGap(active, position);
+            int context = Math.Max(0, Math.Min(3, _style.ContextLines));
+            int first = Math.Max(0, anchor - context - 1);
+            int last = Math.Min(_lines.Count - 1, anchor + context + 1);
+
+            // Lay out the visible window around the anchor line (y-down screen coordinates).
+            var tops = new Dictionary<int, float>();
+            LineTexture anchorTex = ObtainTexture(anchor, textPx, maxWidth);
+            if (anchorTex == null) return;
+            float vpos = Math.Max(0.05f, Math.Min(0.95f, _style.VerticalPosition));
+            float anchorTop = screenHeight * vpos - anchorTex.Height / 2f + _scrollOffset;
+            tops[anchor] = anchorTop;
+            float cursor = anchorTop;
+            for (int i = anchor - 1; i >= first; i--)
+            {
+                LineTexture tex = ObtainTexture(i, textPx, maxWidth);
+                if (tex == null) break;
+                cursor -= gap + tex.Height;
+                tops[i] = cursor;
+            }
+            cursor = anchorTop + anchorTex.Height;
+            for (int i = anchor + 1; i <= last; i++)
+            {
+                LineTexture tex = ObtainTexture(i, textPx, maxWidth);
+                if (tex == null) break;
+                tops[i] = cursor + gap;
+                cursor += gap + tex.Height;
+            }
+
+            float r = _style.Color.R / 255f;
+            float g = _style.Color.G / 255f;
+            float b = _style.Color.B / 255f;
+            float rgbScale = 1f;
+            if (hdr)
+            {
+                r = SrgbToLinear(r);
+                g = SrgbToLinear(g);
+                b = SrgbToLinear(b);
+                rgbScale = hdrPaperWhite;
+            }
+            float globalAlpha = Math.Max(0f, Math.Min(1f, _style.Opacity)) * _visibility;
+
+            BeginDraw(rtv, screenWidth, screenHeight);
+            try
+            {
+                foreach (KeyValuePair<int, float> entry in tops)
+                {
+                    int index = entry.Key;
+                    float top = entry.Value;
+                    LineTexture tex;
+                    if (!_textures.TryGetValue(index, out tex)) continue;
+                    int distance = Math.Abs(index - anchor);
+                    float target;
+                    if (distance == 0 && highlightActive) target = 1f;
+                    else if (distance == 0) target = 0.45f;
+                    else if (distance <= context) target = 0.38f - 0.1f * (distance - 1);
+                    else target = 0f;
+                    float current;
+                    _lineAlpha.TryGetValue(index, out current);
+                    float alpha = current + (target - current) * frameAlpha;
+                    _lineAlpha[index] = alpha;
+                    if (alpha < 0.01f) continue;
+
+                    float x = LineX(screenWidth, margin, maxWidth, tex);
+                    bool sweeping = index == active && highlightActive && _style.WordSweep && HasSegments(tex);
+
+                    if (sweeping)
+                    {
+                        float lineAlphaScaled = alpha * globalAlpha;
+                        float dimAlpha = 0.42f * lineAlphaScaled;
+                        DrawRegion(tex, x, top, 0f, 0f, tex.Width, tex.Height, r, g, b, dimAlpha, rgbScale, screenWidth, screenHeight);
+                        float brightExtra = Math.Max(0f, lineAlphaScaled - dimAlpha);
+                        for (int ri = 0; ri < tex.Rows.Count; ri++)
+                        {
+                            Row row = tex.Rows[ri];
+                            float sweepX = SweepPosition(row, position);
+                            if (sweepX <= row.Left) continue;
+                            DrawRegion(tex, x, top, row.Left, row.Top, sweepX, row.Bottom, r, g, b, brightExtra, rgbScale, screenWidth, screenHeight);
+                            // Soft leading edge.
+                            float feather = textPx * 0.5f;
+                            const int steps = 4;
+                            for (int s = 0; s < steps; s++)
+                            {
+                                float fx1 = sweepX + feather * s / steps;
+                                float fx2 = Math.Min(sweepX + feather * (s + 1) / steps, row.Right);
+                                if (fx2 <= fx1) break;
+                                float fa = brightExtra * (1f - (s + 1f) / (steps + 1f));
+                                DrawRegion(tex, x, top, fx1, row.Top, fx2, row.Bottom, r, g, b, fa, rgbScale, screenWidth, screenHeight);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        DrawRegion(tex, x, top, 0f, 0f, tex.Width, tex.Height, r, g, b, alpha * globalAlpha, rgbScale, screenWidth, screenHeight);
+                    }
+                }
+            }
+            finally
+            {
+                EndDraw();
+            }
+
+            EvictTextures(anchor - context - 3, anchor + context + 3);
+        }
+
+        private float LineX(int screenWidth, float margin, int maxWidth, LineTexture tex)
+        {
+            // Textures span the full text width (plus padding) with alignment baked in.
+            int pad = (tex.Width - maxWidth) / 2;
+            switch (_style.Alignment)
+            {
+                case "left": return (float)Math.Round(margin - pad);
+                case "right": return (float)Math.Round(screenWidth - margin - maxWidth - pad);
+                default: return (float)Math.Round((screenWidth - tex.Width) / 2f);
+            }
+        }
+
+        private static bool HasSegments(LineTexture tex)
+        {
+            for (int i = 0; i < tex.Rows.Count; i++) if (tex.Rows[i].Segments.Count > 0) return true;
+            return false;
+        }
+
+        private long CurrentPositionMs()
+        {
+            long pos = _timeline.PositionAt(DateTime.UtcNow);
+            return _timeline.IsPlaying ? pos + LookaheadMs : pos;
+        }
+
+        /// <summary>True during a long instrumental break after <paramref name="index"/> finished.</summary>
+        private bool IsInGap(int index, long position)
+        {
+            LyricsLine line = _lines[index];
+            long end = Math.Max(line.EndTimestamp, line.BackgroundEndTimestamp);
+            if (end <= line.Timestamp) return false;
+            long next = index + 1 < _lines.Count ? _lines[index + 1].Timestamp : long.MaxValue;
+            return position > end + 2500 && next - position > 2000;
+        }
+
+        private float DistanceBetween(int from, int to, float textPx, int maxWidth, float gap)
+        {
+            if (from == to) return 0f;
+            int lo = Math.Min(from, to);
+            int hi = Math.Max(from, to);
+            LineTexture loTex = ObtainTexture(lo, textPx, maxWidth);
+            if (loTex == null) return 0f;
+            float distance = loTex.Height / 2f;
+            for (int i = lo + 1; i < hi; i++)
+            {
+                LineTexture mid = ObtainTexture(i, textPx, maxWidth);
+                distance += gap + (mid != null ? mid.Height : 0);
+            }
+            LineTexture hiTex = ObtainTexture(hi, textPx, maxWidth);
+            if (hiTex == null) return 0f;
+            distance += gap + hiTex.Height / 2f;
+            // Moving forward: the new anchor starts lower on screen and scrolls up.
+            return to > from ? distance : -distance;
+        }
+
+        private static float SweepPosition(Row row, long position)
+        {
+            float x = row.Left;
+            for (int i = 0; i < row.Segments.Count; i++)
+            {
+                Segment seg = row.Segments[i];
+                if (position >= seg.EndMs)
+                {
+                    x = seg.Right;
+                }
+                else if (position >= seg.StartMs)
+                {
+                    long span = Math.Max(1, seg.EndMs - seg.StartMs);
+                    float t = (float)(position - seg.StartMs) / span;
+                    return seg.Left + (seg.Right - seg.Left) * t;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            if (row.Segments.Count > 0 && position >= row.Segments[row.Segments.Count - 1].EndMs) return row.Right;
+            return x;
+        }
+
+        // region D3D drawing
+
+        private void BeginDraw(ID3D11RenderTargetView rtv, int screenWidth, int screenHeight)
+        {
+            _context.OMSetRenderTargets(rtv);
+            _context.OMSetBlendState(_blend);
+            _context.RSSetViewport(new Viewport(0, 0, screenWidth, screenHeight));
+            _context.IASetPrimitiveTopology(PrimitiveTopology.TriangleStrip);
+            _context.IASetInputLayout(null);
+            _context.VSSetShader(_vs);
+            _context.PSSetShader(_ps);
+            _context.VSSetConstantBuffer(0, _cb);
+            _context.PSSetConstantBuffer(0, _cb);
+            _context.PSSetSampler(0, _sampler);
+        }
+
+        private void EndDraw()
+        {
+            _context.PSSetShaderResource(0, null);
+            _context.OMSetBlendState(null);
+        }
+
+        private void DrawRegion(
+            LineTexture tex, float x, float y,
+            float left, float top, float right, float bottom,
+            float r, float g, float b, float alpha, float rgbScale,
+            int screenWidth, int screenHeight)
+        {
+            if (alpha <= 0f || right <= left || bottom <= top) return;
+            float w = tex.Width;
+            float h = tex.Height;
+            var p = new SpriteParams
+            {
+                Dst = new Vector4(x + left, y + top, right - left, bottom - top),
+                Uv = new Vector4(left / w, top / h, right / w, bottom / h),
+                Tint = new Vector4(r * alpha, g * alpha, b * alpha, alpha),
+                ScreenW = screenWidth,
+                ScreenH = screenHeight,
+                RgbScale = rgbScale
+            };
+            _context.UpdateSubresource(p, _cb);
+            _context.PSSetShaderResource(0, tex.Srv);
+            _context.Draw(4, 0);
+        }
+
+        // region Line textures
+
+        private LineTexture ObtainTexture(int index, float textPx, int maxWidth)
+        {
+            LineTexture existing;
+            if (_textures.TryGetValue(index, out existing)) return existing;
+            if (index < 0 || index >= _lines.Count) return null;
+            LineTexture created = null;
+            try
+            {
+                created = CreateLineTexture(_lines[index], textPx, maxWidth);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Lyrics line texture failed", ex);
+            }
+            if (created == null) return null;
+            _textures[index] = created;
+            return created;
+        }
+
+        private LineTexture CreateLineTexture(LyricsLine line, float textPx, int maxWidth)
+        {
+            string mainText = line.Text ?? "";
+            string bgText = line.Background;
+            bool hasMain = !string.IsNullOrWhiteSpace(mainText);
+            bool hasBg = !string.IsNullOrWhiteSpace(bgText);
+            if (!hasMain && !hasBg) return null;
+
+            StringAlignment align = _style.Alignment == "left" ? StringAlignment.Near
+                : _style.Alignment == "right" ? StringAlignment.Far
+                : StringAlignment.Center;
+            float shadowRadius = _style.Shadow ? textPx * 0.22f : 0f;
+            int pad = (int)Math.Ceiling(Math.Max(textPx * 0.2f, shadowRadius * 1.6f));
+
+            using (var format = (StringFormat)StringFormat.GenericTypographic.Clone())
+            using (var mainFont = new Font(PickFontFamily(mainText + (bgText ?? "")), textPx, _style.Bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var bgFont = new Font(PickFontFamily(bgText ?? mainText), textPx * 0.72f, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var measureBmp = new Bitmap(1, 1, PixelFormat.Format32bppArgb))
+            using (Graphics mg = Graphics.FromImage(measureBmp))
+            {
+                format.Alignment = align;
+                format.LineAlignment = StringAlignment.Near;
+                format.Trimming = StringTrimming.None;
+                format.FormatFlags = (format.FormatFlags | StringFormatFlags.MeasureTrailingSpaces) & ~StringFormatFlags.LineLimit;
+                mg.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+
+                float mainH = hasMain ? (float)Math.Ceiling(mg.MeasureString(mainText, mainFont, maxWidth, format).Height) : 0f;
+                float bgH = hasBg ? (float)Math.Ceiling(mg.MeasureString(bgText, bgFont, maxWidth, format).Height) : 0f;
+                float bgGap = hasMain && hasBg ? textPx * 0.15f : 0f;
+                int width = maxWidth + pad * 2;
+                int height = Math.Max(1, (int)Math.Ceiling(mainH + bgGap + bgH) + pad * 2);
+                float shadowPad = shadowRadius * 1.2f;
+
+                var result = new LineTexture { Width = width, Height = height };
+                var mainRect = new RectangleF(pad, pad, maxWidth, mainH + textPx);
+                var bgRect = new RectangleF(pad, pad + mainH + bgGap, maxWidth, bgH + textPx);
+
+                using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
+                {
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.Clear(Color.Transparent);
+                        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                        if (hasMain)
+                        {
+                            g.DrawString(mainText, mainFont, Brushes.White, mainRect, format);
+                            result.Rows.AddRange(BuildRows(g, mainText, mainFont, mainRect, format, line.Words, shadowPad, textPx));
+                        }
+                        if (hasBg)
+                        {
+                            using (var bgBrush = new SolidBrush(Color.FromArgb(210, 255, 255, 255)))
+                            {
+                                g.DrawString(bgText, bgFont, bgBrush, bgRect, format);
+                            }
+                            result.Rows.AddRange(BuildRows(g, bgText, bgFont, bgRect, format, line.BackgroundWords, shadowPad, textPx * 0.72f));
+                        }
+                    }
+
+                    byte[] pixels = ComposePremultiplied(bmp, shadowRadius, textPx * 0.06f);
+                    UploadTexture(result, pixels, width, height);
+                }
+                return result;
+            }
+        }
+
+        /// <summary>
+        /// Measures each glyph, groups glyphs into visual rows and maps timed words onto row x-ranges.
+        /// </summary>
+        private static List<Row> BuildRows(Graphics g, string text, Font font, RectangleF rect, StringFormat format, List<LyricsWord> words, float shadowPad, float fontPx)
+        {
+            int n = text.Length;
+            var charRects = new RectangleF?[n];
+            var indices = new List<int>();
+            for (int i = 0; i < n; i++)
+            {
+                if (char.IsWhiteSpace(text[i]) || char.IsLowSurrogate(text[i])) continue;
+                indices.Add(i);
+            }
+
+            const int batch = 32; // GDI+ limit for SetMeasurableCharacterRanges
+            for (int start = 0; start < indices.Count; start += batch)
+            {
+                int count = Math.Min(batch, indices.Count - start);
+                var ranges = new CharacterRange[count];
+                for (int k = 0; k < count; k++)
+                {
+                    int idx = indices[start + k];
+                    int len = char.IsHighSurrogate(text[idx]) && idx + 1 < n ? 2 : 1;
+                    ranges[k] = new CharacterRange(idx, len);
+                }
+                using (var f = (StringFormat)format.Clone())
+                {
+                    f.SetMeasurableCharacterRanges(ranges);
+                    Region[] regions = g.MeasureCharacterRanges(text, font, rect, f);
+                    for (int k = 0; k < regions.Length; k++)
+                    {
+                        RectangleF bounds = regions[k].GetBounds(g);
+                        regions[k].Dispose();
+                        if (bounds.Width > 0 && bounds.Height > 0) charRects[indices[start + k]] = bounds;
+                    }
+                }
+            }
+
+            // Group glyphs into rows (they come in reading order).
+            var rows = new List<Row>();
+            var charRow = new int[n];
+            for (int i = 0; i < n; i++) charRow[i] = -1;
+            Row currentRow = null;
+            float rowCenter = 0f;
+            for (int i = 0; i < n; i++)
+            {
+                if (!charRects[i].HasValue) continue;
+                RectangleF cr = charRects[i].Value;
+                float center = cr.Top + cr.Height / 2f;
+                if (currentRow == null || Math.Abs(center - rowCenter) > fontPx * 0.5f)
+                {
+                    currentRow = new Row { Top = cr.Top, Bottom = cr.Bottom, Left = cr.Left, Right = cr.Right };
+                    rowCenter = center;
+                    rows.Add(currentRow);
+                }
+                else
+                {
+                    currentRow.Top = Math.Min(currentRow.Top, cr.Top);
+                    currentRow.Bottom = Math.Max(currentRow.Bottom, cr.Bottom);
+                    currentRow.Left = Math.Min(currentRow.Left, cr.Left);
+                    currentRow.Right = Math.Max(currentRow.Right, cr.Right);
+                }
+                charRow[i] = rows.Count - 1;
+            }
+
+            if (words != null)
+            {
+                for (int w = 0; w < words.Count; w++)
+                {
+                    LyricsWord word = words[w];
+                    int s = Math.Max(0, Math.Min(n, word.StartOffset));
+                    int e = Math.Max(0, Math.Min(n, word.EndOffset));
+                    int rowIdx = -1;
+                    float left = float.MaxValue, right = float.MinValue;
+                    for (int i = s; i < e; i++)
+                    {
+                        if (!charRects[i].HasValue) continue;
+                        if (rowIdx < 0) rowIdx = charRow[i];
+                        else if (charRow[i] != rowIdx) break;
+                        left = Math.Min(left, charRects[i].Value.Left);
+                        right = Math.Max(right, charRects[i].Value.Right);
+                    }
+                    if (rowIdx < 0 || right <= left) continue;
+                    rows[rowIdx].Segments.Add(new Segment
+                    {
+                        Left = left,
+                        Right = right,
+                        StartMs = word.StartTimeMs,
+                        EndMs = Math.Max(word.EndTimeMs, word.StartTimeMs + 1)
+                    });
+                }
+            }
+
+            // Extend each row so the swept region also covers the glyphs' baked-in shadow.
+            for (int i = 0; i < rows.Count; i++)
+            {
+                Row row = rows[i];
+                row.Top -= shadowPad;
+                row.Bottom += shadowPad;
+                row.Left -= shadowPad;
+                row.Right += shadowPad;
+                row.Segments.Sort(delegate(Segment a, Segment b) { return a.StartMs.CompareTo(b.StartMs); });
+            }
+            return rows;
+        }
+
+        /// <summary>
+        /// Turns the white-on-transparent text bitmap into premultiplied BGRA with a soft drop shadow
+        /// (white text over a blurred black shadow), ready to be tinted in the shader.
+        /// </summary>
+        private static unsafe byte[] ComposePremultiplied(Bitmap bmp, float shadowRadius, float shadowDy)
+        {
+            int w = bmp.Width;
+            int h = bmp.Height;
+            var textA = new float[w * h];
+            BitmapData data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                for (int y = 0; y < h; y++)
+                {
+                    byte* row = (byte*)data.Scan0 + y * data.Stride;
+                    int o = y * w;
+                    for (int x = 0; x < w; x++) textA[o + x] = row[x * 4 + 3] / 255f;
+                }
+            }
+            finally
+            {
+                bmp.UnlockBits(data);
+            }
+
+            float[] shadowA = null;
+            if (shadowRadius > 0.5f)
+            {
+                shadowA = new float[w * h];
+                int dy = (int)Math.Round(shadowDy);
+                for (int y = 0; y < h; y++)
+                {
+                    int sy = y - dy;
+                    if (sy < 0 || sy >= h) continue;
+                    Array.Copy(textA, sy * w, shadowA, y * w, w);
+                }
+                int radius = Math.Max(1, (int)Math.Round(shadowRadius * 0.5f));
+                var tmp = new float[w * h];
+                for (int pass = 0; pass < 3; pass++)
+                {
+                    BoxBlurH(shadowA, tmp, w, h, radius);
+                    BoxBlurV(tmp, shadowA, w, h, radius);
+                }
+            }
+
+            var outBytes = new byte[w * h * 4];
+            for (int i = 0; i < w * h; i++)
+            {
+                float ta = textA[i];
+                float sa = shadowA != null ? shadowA[i] * 0.55f : 0f;
+                float outA = ta + sa * (1f - ta);
+                byte c = (byte)Math.Round(Math.Min(1f, ta) * 255f);
+                int o = i * 4;
+                outBytes[o] = c;
+                outBytes[o + 1] = c;
+                outBytes[o + 2] = c;
+                outBytes[o + 3] = (byte)Math.Round(Math.Min(1f, outA) * 255f);
+            }
+            return outBytes;
+        }
+
+        private static void BoxBlurH(float[] src, float[] dst, int w, int h, int r)
+        {
+            float inv = 1f / (2 * r + 1);
+            for (int y = 0; y < h; y++)
+            {
+                int o = y * w;
+                float acc = 0f;
+                for (int x = -r; x <= r; x++) acc += src[o + Math.Max(0, Math.Min(w - 1, x))];
+                for (int x = 0; x < w; x++)
+                {
+                    dst[o + x] = acc * inv;
+                    int addX = Math.Min(w - 1, x + r + 1);
+                    int subX = Math.Max(0, x - r);
+                    acc += src[o + addX] - src[o + subX];
+                }
+            }
+        }
+
+        private static void BoxBlurV(float[] src, float[] dst, int w, int h, int r)
+        {
+            float inv = 1f / (2 * r + 1);
+            for (int x = 0; x < w; x++)
+            {
+                float acc = 0f;
+                for (int y = -r; y <= r; y++) acc += src[Math.Max(0, Math.Min(h - 1, y)) * w + x];
+                for (int y = 0; y < h; y++)
+                {
+                    dst[y * w + x] = acc * inv;
+                    int addY = Math.Min(h - 1, y + r + 1);
+                    int subY = Math.Max(0, y - r);
+                    acc += src[addY * w + x] - src[subY * w + x];
+                }
+            }
+        }
+
+        private unsafe void UploadTexture(LineTexture target, byte[] pixels, int width, int height)
+        {
+            var desc = new Texture2DDescription(
+                Format.B8G8R8A8_UNorm,
+                (uint)width,
+                (uint)height,
+                1,
+                1,
+                BindFlags.ShaderResource,
+                ResourceUsage.Immutable
+            );
+            fixed (byte* p = pixels)
+            {
+                var sub = new SubresourceData((IntPtr)p, (uint)(width * 4));
+                target.Texture = _device.CreateTexture2D(desc, new SubresourceData[] { sub });
+            }
+            target.Srv = _device.CreateShaderResourceView(target.Texture);
+        }
+
+        private static readonly Dictionary<string, FontFamily> FamilyCache = new Dictionary<string, FontFamily>();
+
+        /// <summary>Picks a UI font that covers the script; GDI+ font fallback for CJK is unreliable.</summary>
+        private static FontFamily PickFontFamily(string text)
+        {
+            bool hangul = false, kana = false, han = false;
+            foreach (char c in text ?? "")
+            {
+                if ((c >= 0xAC00 && c <= 0xD7AF) || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F)) hangul = true;
+                else if (c >= 0x3040 && c <= 0x30FF) kana = true;
+                else if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0xF900 && c <= 0xFAFF)) han = true;
+            }
+            if (hangul) return GetFamily("Malgun Gothic");
+            if (kana) return GetFamily("Yu Gothic UI");
+            if (han) return GetFamily("Microsoft YaHei UI");
+            return GetFamily("Segoe UI");
+        }
+
+        private static FontFamily GetFamily(string name)
+        {
+            lock (FamilyCache)
+            {
+                FontFamily family;
+                if (FamilyCache.TryGetValue(name, out family)) return family;
+                try
+                {
+                    family = new FontFamily(name);
+                }
+                catch (ArgumentException)
+                {
+                    family = FontFamily.GenericSansSerif;
+                }
+                FamilyCache[name] = family;
+                return family;
+            }
+        }
+
+        private void EvictTextures(int keepFrom, int keepTo)
+        {
+            if (_textures.Count <= keepTo - keepFrom + 1) return;
+            var remove = new List<int>();
+            foreach (KeyValuePair<int, LineTexture> entry in _textures)
+            {
+                if (entry.Key < keepFrom || entry.Key > keepTo) remove.Add(entry.Key);
+            }
+            for (int i = 0; i < remove.Count; i++)
+            {
+                _textures[remove[i]].Dispose();
+                _textures.Remove(remove[i]);
+                _lineAlpha.Remove(remove[i]);
+            }
+        }
+
+        private void ClearTextures()
+        {
+            foreach (LineTexture tex in _textures.Values)
+            {
+                try { tex.Dispose(); } catch { }
+            }
+            _textures.Clear();
+            _layoutKey = "";
+        }
+
+        private static float SrgbToLinear(float c)
+        {
+            return c <= 0.04045f ? c / 12.92f : (float)Math.Pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+
+        public void Dispose()
+        {
+            ClearTextures();
+            if (_sampler != null) { _sampler.Dispose(); _sampler = null; }
+            if (_blend != null) { _blend.Dispose(); _blend = null; }
+            if (_cb != null) { _cb.Dispose(); _cb = null; }
+            if (_ps != null) { _ps.Dispose(); _ps = null; }
+            if (_vs != null) { _vs.Dispose(); _vs = null; }
+        }
+    }
+}

@@ -22,6 +22,7 @@ namespace DiffuseWindows
         private MediaSessionWatcher _mediaWatcher;
         private WasapiAudioMonitor _audioMonitor;
         private readonly OnlineBpmService _onlineBpmService = new OnlineBpmService();
+        private readonly LyricsRepository _lyricsRepository = new LyricsRepository();
 
         private MediaStateSnapshot _lastMedia;
         private Bitmap _currentAlbumArt;
@@ -40,6 +41,13 @@ namespace DiffuseWindows
         private CancellationTokenSource _onlineLookupCts;
         private int _lastUiBpm;
         private string _lastUiBpmSource = "";
+
+        private MediaTimelineSnapshot _lastTimeline = new MediaTimelineSnapshot();
+        private List<LyricsLine> _lyricsLines = new List<LyricsLine>();
+        private string _lyricsTrackKey = "";
+        private CancellationTokenSource _lyricsCts;
+        private Color _lyricsPaletteColor = Color.White;
+        private WallpaperLyricsStyle _lyricsStyle;
 
         public App()
         {
@@ -189,13 +197,15 @@ namespace DiffuseWindows
 
             RebuildHosts("startup");
 
-            _mediaWatcher = new MediaSessionWatcher(DispatcherQueue.GetForCurrentThread(), OnMediaChanged);
+            _mediaWatcher = new MediaSessionWatcher(DispatcherQueue.GetForCurrentThread(), OnMediaChanged, OnTimelineChanged);
             _mediaWatcher.Start();
 
             _audioMonitor = new WasapiAudioMonitor(OnAudioBands, OnBpmDetected);
             _audioMonitor.SetEnabled(_settings.EnableLiveBeats && _settings.BpmSource != "online");
 
             RecomputeEffectiveTexture();
+            PushLyricsStyle(force: true);
+            UpdateLyricsStatus(_settings.WallpaperLyricsEnabled ? "Waiting for music" : null);
 
             // Float cleanly into the system tray on startup (or pop open briefly if --show-ui passed).
             if (_showOnLaunch)
@@ -302,6 +312,13 @@ namespace DiffuseWindows
                         _hosts[i].QueuePlaybackState(_lastMedia != null && _lastMedia.IsPlaying);
                     }
                 }
+
+                for (int i = 0; i < _hosts.Count; i++)
+                {
+                    if (_lyricsStyle != null) _hosts[i].QueueLyricsStyle(_lyricsStyle);
+                    _hosts[i].QueueLyrics(_lyricsLines);
+                    _hosts[i].QueueLyricsTimeline(_lastTimeline);
+                }
             }
             finally
             {
@@ -394,6 +411,9 @@ namespace DiffuseWindows
             {
                 RecomputeEffectiveTexture();
             }
+
+            PushLyricsStyle(force: false);
+            RefreshLyricsTrack();
         }
 
         private void OnMediaChanged(MediaStateSnapshot snap)
@@ -406,6 +426,8 @@ namespace DiffuseWindows
                 _currentAlbumArt = new Bitmap(snap.AlbumArt);
                 snap.AlbumArt.Dispose();
                 snap.AlbumArt = null;
+                _lyricsPaletteColor = LyricsPalette.LightPaletteColor(_currentAlbumArt);
+                PushLyricsStyle(force: false);
             }
             else if (!snap.HasSession && !_settings.PreserveAfterPause)
             {
@@ -429,6 +451,112 @@ namespace DiffuseWindows
             }
 
             RecomputeEffectiveTexture();
+            RefreshLyricsTrack();
+        }
+
+        private void OnTimelineChanged(MediaTimelineSnapshot timeline)
+        {
+            if (IsShuttingDown || timeline == null) return;
+            _lastTimeline = timeline;
+            for (int i = 0; i < _hosts.Count; i++)
+            {
+                _hosts[i].QueueLyricsTimeline(timeline);
+            }
+        }
+
+        private void PushLyricsStyle(bool force)
+        {
+            WallpaperLyricsStyle style = WallpaperLyricsStyle.FromSettings(_settings, _lyricsPaletteColor);
+            if (!force && style.SameAs(_lyricsStyle)) return;
+            _lyricsStyle = style;
+            for (int i = 0; i < _hosts.Count; i++)
+            {
+                _hosts[i].QueueLyricsStyle(style);
+            }
+        }
+
+        private void PublishLyrics(List<LyricsLine> lines)
+        {
+            _lyricsLines = lines ?? new List<LyricsLine>();
+            for (int i = 0; i < _hosts.Count; i++)
+            {
+                _hosts[i].QueueLyrics(_lyricsLines);
+            }
+        }
+
+        private void CancelLyricsLookup()
+        {
+            if (_lyricsCts != null)
+            {
+                try { _lyricsCts.Cancel(); _lyricsCts.Dispose(); } catch { }
+                _lyricsCts = null;
+            }
+        }
+
+        /// <summary>
+        /// Fetches synced lyrics when the track (or source) changes; only synced lyrics are
+        /// shown on the wallpaper since plain text cannot follow playback.
+        /// </summary>
+        private async void RefreshLyricsTrack()
+        {
+            if (IsShuttingDown) return;
+            MediaStateSnapshot snap = _lastMedia;
+            bool enabled = _settings.WallpaperLyricsEnabled;
+            string provider = LyricsProviders.FromKey(_settings.LyricsProvider);
+            string title = snap != null && snap.HasSession ? (snap.Title ?? "") : "";
+            string artist = snap != null && snap.HasSession ? (snap.Artist ?? "") : "";
+            string album = snap != null && snap.HasSession ? (snap.Album ?? "") : "";
+            long durationMs = snap != null && snap.DurationMs > 0 ? snap.DurationMs : _lastTimeline.DurationMs;
+
+            string key = enabled ? provider + "|" + artist + "|" + title + "|" + album : "";
+            if (key == _lyricsTrackKey) return;
+            _lyricsTrackKey = key;
+
+            CancelLyricsLookup();
+            PublishLyrics(new List<LyricsLine>());
+            if (!enabled || string.IsNullOrWhiteSpace(title))
+            {
+                UpdateLyricsStatus(enabled ? "Waiting for music" : null);
+                return;
+            }
+
+            UpdateLyricsStatus("Searching " + LyricsProviders.DisplayName(provider) + "…");
+            var cts = new CancellationTokenSource();
+            _lyricsCts = cts;
+            CancellationToken token = cts.Token;
+            try
+            {
+                LyricsLookupResult result = await System.Threading.Tasks.Task.Run(
+                    () => _lyricsRepository.FetchAsync(title, artist, album, durationMs, provider, token));
+                if (IsShuttingDown || token.IsCancellationRequested || _lyricsTrackKey != key) return;
+
+                if (result != null && result.IsSynced && result.Lines.Count > 0)
+                {
+                    PublishLyrics(result.Lines);
+                    UpdateLyricsStatus(string.Format(
+                        "{0} · {1}",
+                        LyricsProviders.DisplayName(result.Provider),
+                        result.HasWordTiming ? "word-by-word" : "line-synced"));
+                    AppLogger.Info(string.Format("Lyrics: {0} lines from {1} (words={2})", result.Lines.Count, result.Provider, result.HasWordTiming));
+                }
+                else
+                {
+                    UpdateLyricsStatus("No synced lyrics found");
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Lyrics lookup failed", ex);
+                if (_lyricsTrackKey == key) UpdateLyricsStatus("Lyrics lookup failed");
+            }
+        }
+
+        private void UpdateLyricsStatus(string status)
+        {
+            if (_mainWindow != null) _mainWindow.UpdateLyricsStatus(status);
         }
 
         private void RecomputeEffectiveTexture()
@@ -569,19 +697,13 @@ namespace DiffuseWindows
                 }
                 else
                 {
-                    if (_audioBpmConf >= 0.40f && _audioBpm > 20f)
-                    {
-                        bpmToApply = _audioBpm;
-                        confToApply = _audioBpmConf;
-                        sourceLabel = "Audio";
-                    }
-                    else if (_onlineBpm > 20f)
+                    if (_onlineBpm > 20f)
                     {
                         bpmToApply = _onlineBpm;
-                        confToApply = 0.85f;
+                        confToApply = 0.90f;
                         sourceLabel = _onlineBpmSource;
                     }
-                    else
+                    else if (_audioBpmConf >= 0.25f && _audioBpm > 20f)
                     {
                         bpmToApply = _audioBpm;
                         confToApply = _audioBpmConf;
@@ -627,6 +749,7 @@ namespace DiffuseWindows
 
             try { _displayChangeDebounce?.Dispose(); } catch { }
             try { CancelOnlineBpmLookup(clearValue: false); _onlineBpmService.Dispose(); } catch { }
+            try { CancelLyricsLookup(); _lyricsRepository.Dispose(); } catch { }
             try { _mediaWatcher?.Dispose(); } catch { }
             try { _audioMonitor?.Dispose(); } catch { }
             try { _trayIcon?.Dispose(); } catch { }

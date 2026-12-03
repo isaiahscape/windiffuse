@@ -15,26 +15,51 @@ namespace DiffuseWindows
         public bool IsPlaying;
         public string Title = "";
         public string Artist = "";
+        public string Album = "";
+        public long DurationMs;
         public string SourceApp = "";
         public Bitmap AlbumArt;
+    }
+
+    /// <summary>Playback position reported by SMTC; extrapolate with <see cref="PositionAt"/>.</summary>
+    public sealed class MediaTimelineSnapshot
+    {
+        public bool HasSession;
+        public bool IsPlaying;
+        public long PositionMs;
+        public DateTime UpdatedUtc;
+        public double Rate = 1.0;
+        public long DurationMs;
+
+        public long PositionAt(DateTime nowUtc)
+        {
+            if (!IsPlaying || UpdatedUtc == DateTime.MinValue) return PositionMs;
+            double elapsedMs = Math.Max(0.0, (nowUtc - UpdatedUtc).TotalMilliseconds);
+            long pos = PositionMs + (long)(elapsedMs * (Rate > 0 ? Rate : 1.0));
+            return DurationMs > 0 ? Math.Min(pos, DurationMs) : pos;
+        }
     }
 
     internal sealed class MediaSessionWatcher : IDisposable
     {
         private readonly DispatcherQueue _dispatcher;
         private readonly Action<MediaStateSnapshot> _onChanged;
+        private readonly Action<MediaTimelineSnapshot> _onTimeline;
         private readonly Timer _pollTimer;
 
         private GlobalSystemMediaTransportControlsSessionManager _manager;
         private GlobalSystemMediaTransportControlsSession _currentSession;
         private string _lastTrackKey = "";
+        private string _lastTimelineKey = "";
+        private DateTime _lastTimelineObservedUtc = DateTime.MinValue;
         private int _refreshInFlight;
         private bool _disposed;
 
-        public MediaSessionWatcher(DispatcherQueue dispatcher, Action<MediaStateSnapshot> onChanged)
+        public MediaSessionWatcher(DispatcherQueue dispatcher, Action<MediaStateSnapshot> onChanged, Action<MediaTimelineSnapshot> onTimeline = null)
         {
             _dispatcher = dispatcher;
             _onChanged = onChanged;
+            _onTimeline = onTimeline;
             _pollTimer = new Timer(delegate { TriggerRefresh(); }, null, Timeout.Infinite, Timeout.Infinite);
         }
 
@@ -73,6 +98,7 @@ namespace DiffuseWindows
                 {
                     _currentSession.MediaPropertiesChanged -= OnSessionChanged;
                     _currentSession.PlaybackInfoChanged -= OnSessionChanged;
+                    _currentSession.TimelinePropertiesChanged -= OnSessionChanged;
                 }
                 catch { }
             }
@@ -82,6 +108,7 @@ namespace DiffuseWindows
             {
                 _currentSession.MediaPropertiesChanged += OnSessionChanged;
                 _currentSession.PlaybackInfoChanged += OnSessionChanged;
+                _currentSession.TimelinePropertiesChanged += OnSessionChanged;
             }
         }
 
@@ -104,6 +131,7 @@ namespace DiffuseWindows
 
                     if (session == null)
                     {
+                        EmitTimelineIfChanged(new MediaTimelineSnapshot(), "none");
                         EmitIfChanged(new MediaStateSnapshot { HasSession = false, IsPlaying = false }, "none");
                         return;
                     }
@@ -115,10 +143,13 @@ namespace DiffuseWindows
                     var props = await session.TryGetMediaPropertiesAsync().AsTask();
                     string title = props != null && props.Title != null ? props.Title : "";
                     string artist = props != null && props.Artist != null ? props.Artist : "";
+                    string album = props != null && props.AlbumTitle != null ? props.AlbumTitle : "";
                     string sourceApp = session.SourceAppUserModelId ?? "";
                     bool hasThumb = props != null && props.Thumbnail != null;
 
-                    string key = sourceApp + "|" + playing + "|" + title + "|" + artist + "|" + hasThumb;
+                    long durationMs = EmitTimeline(session, playbackInfo, playing, title);
+
+                    string key = sourceApp + "|" + playing + "|" + title + "|" + artist + "|" + album + "|" + hasThumb;
                     if (key == _lastTrackKey)
                     {
                         return;
@@ -136,13 +167,15 @@ namespace DiffuseWindows
                         IsPlaying = playing,
                         Title = title,
                         Artist = artist,
+                        Album = album,
+                        DurationMs = durationMs,
                         SourceApp = sourceApp,
                         AlbumArt = art
                     };
 
                     if (hasThumb && art == null)
                     {
-                        key = sourceApp + "|" + playing + "|" + title + "|" + artist + "|pending";
+                        key = sourceApp + "|" + playing + "|" + title + "|" + artist + "|" + album + "|pending";
                     }
 
                     EmitIfChanged(snap, key);
@@ -155,6 +188,65 @@ namespace DiffuseWindows
                     Interlocked.Exchange(ref _refreshInFlight, 0);
                 }
             });
+        }
+
+        /// <summary>Reads SMTC timeline properties and publishes them when they change. Returns the duration.</summary>
+        private long EmitTimeline(
+            GlobalSystemMediaTransportControlsSession session,
+            GlobalSystemMediaTransportControlsSessionPlaybackInfo playbackInfo,
+            bool playing,
+            string title)
+        {
+            try
+            {
+                GlobalSystemMediaTransportControlsSessionTimelineProperties tl = session.GetTimelineProperties();
+                if (tl == null) return 0;
+                long durationMs = (long)Math.Max(0.0, (tl.EndTime - tl.StartTime).TotalMilliseconds);
+                long positionMs = (long)Math.Max(0.0, (tl.Position - tl.StartTime).TotalMilliseconds);
+                double rate = playbackInfo != null && playbackInfo.PlaybackRate.HasValue ? playbackInfo.PlaybackRate.Value : 1.0;
+                if (rate <= 0) rate = 1.0;
+                DateTime lastUpdated = tl.LastUpdatedTime.UtcDateTime;
+
+                string key = title + "|" + playing + "|" + positionMs + "|" + lastUpdated.Ticks + "|" +
+                             rate.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "|" + durationMs;
+                DateTime now = DateTime.UtcNow;
+                if (key != _lastTimelineKey)
+                {
+                    // Some players report no (or a bogus) update time; anchor to when we first saw the value.
+                    _lastTimelineObservedUtc = (lastUpdated.Year < 2000 || lastUpdated > now.AddSeconds(5)) ? now : lastUpdated;
+                }
+                EmitTimelineIfChanged(new MediaTimelineSnapshot
+                {
+                    HasSession = true,
+                    IsPlaying = playing,
+                    PositionMs = positionMs,
+                    UpdatedUtc = _lastTimelineObservedUtc,
+                    Rate = rate,
+                    DurationMs = durationMs
+                }, key);
+                return durationMs;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        private void EmitTimelineIfChanged(MediaTimelineSnapshot snap, string newKey)
+        {
+            if (_disposed || _onTimeline == null || newKey == _lastTimelineKey) return;
+            _lastTimelineKey = newKey;
+            if (_dispatcher != null)
+            {
+                _dispatcher.TryEnqueue(delegate
+                {
+                    if (!_disposed) _onTimeline(snap);
+                });
+            }
+            else
+            {
+                _onTimeline(snap);
+            }
         }
 
         private void EmitIfChanged(MediaStateSnapshot snap, string newKey)
@@ -222,6 +314,7 @@ namespace DiffuseWindows
                 {
                     _currentSession.MediaPropertiesChanged -= OnSessionChanged;
                     _currentSession.PlaybackInfoChanged -= OnSessionChanged;
+                    _currentSession.TimelinePropertiesChanged -= OnSessionChanged;
                 }
                 catch { }
             }

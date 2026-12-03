@@ -33,6 +33,40 @@ namespace DiffuseWindows
         [DataMember] public bool AttachToDesktop = true;
         [DataMember] public bool StartupConfigured = false;
 
+        [DataMember] public string LyricsProvider = "lrclib";
+        [DataMember] public bool WallpaperLyricsEnabled = false;
+        [DataMember] public float WallpaperLyricsSize = 24f;
+        [DataMember] public float WallpaperLyricsPosition = 0.5f;
+        [DataMember] public float WallpaperLyricsOpacity = 1f;
+        [DataMember] public int WallpaperLyricsContextLines = 1;
+        [DataMember] public string WallpaperLyricsAlignment = "center";
+        [DataMember] public bool WallpaperLyricsMatchPalette = false;
+        [DataMember] public bool WallpaperLyricsWordSweep = true;
+        [DataMember] public bool WallpaperLyricsShadow = true;
+        [DataMember] public bool WallpaperLyricsBold = true;
+        [DataMember] public bool WallpaperLyricsHideWhenPaused = false;
+
+        /// <summary>
+        /// DataContract deserialization skips field initializers, so settings files written before
+        /// these fields existed would otherwise load them as 0/false/null.
+        /// </summary>
+        [OnDeserializing]
+        private void OnDeserializing(StreamingContext context)
+        {
+            LyricsProvider = "lrclib";
+            WallpaperLyricsEnabled = false;
+            WallpaperLyricsSize = 24f;
+            WallpaperLyricsPosition = 0.5f;
+            WallpaperLyricsOpacity = 1f;
+            WallpaperLyricsContextLines = 1;
+            WallpaperLyricsAlignment = "center";
+            WallpaperLyricsMatchPalette = false;
+            WallpaperLyricsWordSweep = true;
+            WallpaperLyricsShadow = true;
+            WallpaperLyricsBold = true;
+            WallpaperLyricsHideWhenPaused = false;
+        }
+
         private static string SettingsDirectory
         {
             get
@@ -80,6 +114,16 @@ namespace DiffuseWindows
             if (TargetFps < 10) TargetFps = 10;
             if (TargetFps > 240) TargetFps = 240;
             if (string.IsNullOrEmpty(DefaultPaletteId)) DefaultPaletteId = "monochrome";
+            LyricsProvider = LyricsProviders.FromKey(LyricsProvider);
+            WallpaperLyricsSize = ClampFloat(WallpaperLyricsSize, 14f, 40f);
+            WallpaperLyricsPosition = ClampFloat(WallpaperLyricsPosition, 0.1f, 0.9f);
+            WallpaperLyricsOpacity = ClampFloat(WallpaperLyricsOpacity, 0.2f, 1f);
+            if (WallpaperLyricsContextLines < 0) WallpaperLyricsContextLines = 0;
+            if (WallpaperLyricsContextLines > 2) WallpaperLyricsContextLines = 2;
+            if (WallpaperLyricsAlignment != "left" && WallpaperLyricsAlignment != "center" && WallpaperLyricsAlignment != "right")
+            {
+                WallpaperLyricsAlignment = "center";
+            }
             if (CustomPalettePath == null) CustomPalettePath = "";
         }
 
