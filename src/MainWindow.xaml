@@ -405,9 +405,28 @@
                                 <ToggleSwitch x:Name="LyricsShadowToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" />
                             </Grid>
 
-                            <Grid>
-                                <TextBlock Text="Bold text" VerticalAlignment="Center" />
-                                <ToggleSwitch x:Name="LyricsBoldToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" />
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="Font weight" FontSize="12.5" />
+                                    <ComboBox x:Name="LyricsWeightCombo" HorizontalAlignment="Stretch">
+                                        <ComboBoxItem Content="Light" Tag="light" />
+                                        <ComboBoxItem Content="Regular" Tag="regular" />
+                                        <ComboBoxItem Content="Semibold" Tag="semibold" />
+                                        <ComboBoxItem Content="Bold" Tag="bold" />
+                                        <ComboBoxItem Content="Black" Tag="black" />
+                                    </ComboBox>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Spacing="2">
+                                    <Grid>
+                                        <TextBlock Text="Glow" FontSize="12.5" />
+                                        <TextBlock x:Name="LyricsGlowValueText" Text="60%" FontSize="12" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                    <Slider x:Name="LyricsGlowSlider" Minimum="0" Maximum="1" StepFrequency="0.05" SnapsTo="StepValues" />
+                                </StackPanel>
                             </Grid>
 
                             <Grid>

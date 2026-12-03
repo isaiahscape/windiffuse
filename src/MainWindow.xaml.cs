@@ -91,6 +91,7 @@ namespace DiffuseWindows
             LyricsSourceCombo.SelectionChanged += OnSettingControlChanged;
             LyricsLinesCombo.SelectionChanged += OnSettingControlChanged;
             LyricsAlignmentCombo.SelectionChanged += OnSettingControlChanged;
+            LyricsWeightCombo.SelectionChanged += OnSettingControlChanged;
 
             ScaleSlider.ValueChanged += OnSliderValueChanged;
             SpeedMinSlider.ValueChanged += OnSliderValueChanged;
@@ -103,6 +104,7 @@ namespace DiffuseWindows
             LyricsSizeSlider.ValueChanged += OnSliderValueChanged;
             LyricsPositionSlider.ValueChanged += OnSliderValueChanged;
             LyricsOpacitySlider.ValueChanged += OnSliderValueChanged;
+            LyricsGlowSlider.ValueChanged += OnSliderValueChanged;
 
             LiveBeatsToggle.Toggled += OnSettingControlChanged;
             PreservePauseToggle.Toggled += OnSettingControlChanged;
@@ -116,7 +118,6 @@ namespace DiffuseWindows
             LyricsWordSweepToggle.Toggled += OnSettingControlChanged;
             LyricsPaletteToggle.Toggled += OnSettingControlChanged;
             LyricsShadowToggle.Toggled += OnSettingControlChanged;
-            LyricsBoldToggle.Toggled += OnSettingControlChanged;
             LyricsHidePausedToggle.Toggled += OnSettingControlChanged;
 
             FpsNumberBox.ValueChanged += OnFpsValueChanged;
@@ -474,7 +475,8 @@ namespace DiffuseWindows
                 LyricsWordSweepToggle.IsOn = _settings.WallpaperLyricsWordSweep;
                 LyricsPaletteToggle.IsOn = _settings.WallpaperLyricsMatchPalette;
                 LyricsShadowToggle.IsOn = _settings.WallpaperLyricsShadow;
-                LyricsBoldToggle.IsOn = _settings.WallpaperLyricsBold;
+                SelectComboByTag(LyricsWeightCombo, _settings.WallpaperLyricsWeight, 3);
+                LyricsGlowSlider.Value = _settings.WallpaperLyricsGlow;
                 LyricsHidePausedToggle.IsOn = _settings.WallpaperLyricsHideWhenPaused;
                 ApplyLyricsPanelState();
 
@@ -510,6 +512,7 @@ namespace DiffuseWindows
             LyricsSizeValueText.Text = string.Format("{0:0}", LyricsSizeSlider.Value);
             LyricsPositionValueText.Text = string.Format("{0}%", (int)Math.Round(LyricsPositionSlider.Value * 100.0));
             LyricsOpacityValueText.Text = string.Format("{0}%", (int)Math.Round(LyricsOpacitySlider.Value * 100.0));
+            LyricsGlowValueText.Text = LyricsGlowSlider.Value < 0.005 ? "Off" : string.Format("{0}%", (int)Math.Round(LyricsGlowSlider.Value * 100.0));
         }
 
         private void ApplyLyricsPanelState()
@@ -581,7 +584,8 @@ namespace DiffuseWindows
             _settings.WallpaperLyricsWordSweep = LyricsWordSweepToggle.IsOn;
             _settings.WallpaperLyricsMatchPalette = LyricsPaletteToggle.IsOn;
             _settings.WallpaperLyricsShadow = LyricsShadowToggle.IsOn;
-            _settings.WallpaperLyricsBold = LyricsBoldToggle.IsOn;
+            _settings.WallpaperLyricsWeight = ComboTag(LyricsWeightCombo, "bold");
+            _settings.WallpaperLyricsGlow = (float)LyricsGlowSlider.Value;
             _settings.WallpaperLyricsHideWhenPaused = LyricsHidePausedToggle.IsOn;
             ApplyLyricsPanelState();
             _settings.UseVSync = VSyncToggle.IsOn;

@@ -30,7 +30,10 @@ namespace DiffuseWindows
         public int ContextLines = 1;
         public bool WordSweep = true;
         public bool Shadow = true;
-        public bool Bold = true;
+        /// <summary>light | regular | semibold | bold | black</summary>
+        public string Weight = "bold";
+        /// <summary>Glow around sung words, 0 = off, 1 = strongest.</summary>
+        public float Glow = 0.6f;
         public bool HideWhenPaused;
 
         public static WallpaperLyricsStyle FromSettings(AppSettings s, Color paletteColor)
@@ -46,7 +49,8 @@ namespace DiffuseWindows
                 ContextLines = s.WallpaperLyricsContextLines,
                 WordSweep = s.WallpaperLyricsWordSweep,
                 Shadow = s.WallpaperLyricsShadow,
-                Bold = s.WallpaperLyricsBold,
+                Weight = s.WallpaperLyricsWeight,
+                Glow = s.WallpaperLyricsGlow,
                 HideWhenPaused = s.WallpaperLyricsHideWhenPaused
             };
         }
@@ -63,7 +67,8 @@ namespace DiffuseWindows
                    ContextLines == o.ContextLines &&
                    WordSweep == o.WordSweep &&
                    Shadow == o.Shadow &&
-                   Bold == o.Bold &&
+                   Weight == o.Weight &&
+                   Glow == o.Glow &&
                    HideWhenPaused == o.HideWhenPaused;
         }
     }
@@ -90,7 +95,13 @@ namespace DiffuseWindows
         private const float ScaleDamping = 25f;
         private const float StaggerSeconds = 0.05f;
         private const float InactiveScale = 0.94f;
-        private const float SungDimAlpha = 0.5f;   // unsung part of the active line
+        // Glow: a soft halo (baked blur of the glyphs) added around sung text. Every sung word gets
+        // GlowBase; long held words (Apple Music / Cider style) swell up to full strength.
+        private const int MaxGlowSegments = 4;
+        private const float GlowRadiusEm = 0.3f;
+        private const float GlowBase = 0.35f;
+        private const float SideColumnFraction = 0.5f;  // max column width for left/right alignment (long lines wrap to two rows)
+        private const float SungDimAlpha = 0.5f;  // unsung part of the active line
 
         [StructLayout(LayoutKind.Sequential)]
         private unsafe struct SpriteParams
@@ -105,6 +116,8 @@ namespace DiffuseWindows
             public Vector4 Tex;     // texture w, h, unsung alpha factor, lift in texels
             public Vector4 Sweep;   // feather in texels, row count, sweep enabled, unused
             public fixed float Rows[MaxSweepRows * 4]; // per row: top, bottom, sweep x, unused
+            public Vector4 Glow;    // base glow, segment count, unused, falloff in texels
+            public fixed float GlowSegs[MaxGlowSegments * 8]; // per segment: left, right, top, bottom; intensity, 0, 0, 0
         }
 
         private sealed class LineAnim
@@ -114,6 +127,7 @@ namespace DiffuseWindows
             public float Scale = InactiveScale, VelocityScale;
             public float Blur;
             public float Alpha;
+            public float GlowLevel;
         }
 
         private const string SpriteVsHlsl = @"
@@ -127,6 +141,8 @@ cbuffer SpriteParams : register(b0) {
     float4 u_tex;
     float4 u_sweep;
     float4 u_rows[8];
+    float4 u_glow;
+    float4 u_glowSeg[8];
 };
 struct VSOut {
     float4 pos : SV_Position;
@@ -154,6 +170,8 @@ cbuffer SpriteParams : register(b0) {
     float4 u_tex;
     float4 u_sweep;
     float4 u_rows[8];
+    float4 u_glow;
+    float4 u_glowSeg[8];
 };
 Texture2D tex0 : register(t0);
 SamplerState samp0 : register(s0);
@@ -176,8 +194,8 @@ float4 SampleBlurred(float2 uv) {
 
 float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float lit = 1.0;
+    float2 tp = uv * u_tex.xy;
     if (u_sweep.z > 0.5) {
-        float2 tp = uv * u_tex.xy;
         int rowCount = (int)u_sweep.y;
         int best = -1;
         float bestD = 1e9;
@@ -194,7 +212,23 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         }
     }
     float2 suv = uv + float2(0.0, u_tex.w * lit / u_tex.y);
-    float4 c = SampleBlurred(suv) * u_tint * lerp(u_tex.z, 1.0, lit);
+    // b = text coverage, g = glow halo, a = text + shadow coverage.
+    float4 s = SampleBlurred(suv);
+    float4 c = float4(u_tint.rgb * s.b, u_tint.a * s.a) * lerp(u_tex.z, 1.0, lit);
+
+    float glow = u_glow.x * lit;
+    int segs = (int)u_glow.y;
+    float R = u_glow.w;
+    [loop] for (int k = 0; k < 4; k++) {
+        if (k >= segs) break;
+        float4 r = u_glowSeg[k * 2];
+        float wx = smoothstep(r.x - R, r.x, tp.x) * (1.0 - smoothstep(r.y, r.y + R, tp.x));
+        float wy = smoothstep(r.z - R, r.z, tp.y) * (1.0 - smoothstep(r.w, r.w + R, tp.y));
+        glow += u_glowSeg[k * 2 + 1].x * wx * wy;
+    }
+    // Additive light (alpha untouched) so the halo brightens whatever is behind it. Kept off
+    // the glyphs themselves so held words glow without washing out.
+    c.rgb += u_tint.rgb * s.g * (1.0 - s.b) * min(glow, 1.0) * 0.8;
     c.rgb *= u_rgbScale;
     return c;
 }";
@@ -306,8 +340,15 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             float scale = Math.Min(screenWidth, screenHeight) / 1080f;
             float textPx = Math.Max(10f, _style.TextSize * 2f * scale);
             float margin = Math.Max(textPx, screenWidth * 0.05f);
-            int maxWidth = (int)Math.Max(1f, Math.Min(screenWidth - 2f * margin, textPx * 30f));
-            string key = maxWidth + "|" + textPx + "|" + _style.Bold + "|" + _style.Alignment + "|" + _style.Shadow;
+            float columnWidth = Math.Min(screenWidth - 2f * margin, textPx * 30f);
+            // Left/right lyrics share the screen with desktop widgets: keep them to one side and
+            // let long lines wrap onto a second row instead of running across the screen.
+            if (_style.Alignment == "left" || _style.Alignment == "right")
+            {
+                columnWidth = Math.Min(columnWidth, screenWidth * SideColumnFraction);
+            }
+            int maxWidth = (int)Math.Max(1f, columnWidth);
+            string key = maxWidth + "|" + textPx + "|" + _style.Weight + "|" + _style.Alignment + "|" + _style.Shadow;
             if (key != _layoutKey)
             {
                 ClearTextures();
@@ -432,6 +473,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                     float targetBlur = isActive || distance == 0 ? 0f : Math.Min(textPx * 0.12f, textPx * 0.035f * distance);
                     a.Alpha += (targetAlpha - a.Alpha) * fade;
                     a.Blur += (targetBlur - a.Blur) * fade;
+                    a.GlowLevel += ((isActive ? 1f : 0f) - a.GlowLevel) * fade;
                     if (a.Alpha < 0.01f) continue;
 
                     float x = LineX(screenWidth, margin, maxWidth, tex);
@@ -451,7 +493,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                     float lineAlpha = a.Alpha * globalAlpha;
                     DrawLine(tex, dst, r, g, b, lineAlpha, rgbScale, a.Blur / Math.Max(0.1f, s),
                         sweeping ? SungDimAlpha : 1f, textPx * 0.05f, sweeping, position, textPx * 0.6f,
-                        screenWidth, screenHeight);
+                        _style.Glow * a.GlowLevel, textPx * GlowRadiusEm, screenWidth, screenHeight);
                 }
             }
             finally
@@ -566,6 +608,36 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             return x;
         }
 
+        /// <summary>
+        /// Long held words get an extra glow that swells while the word is sung and fades out
+        /// shortly after. Returns (intensity, word rect in texture pixels), strongest first.
+        /// </summary>
+        private static List<KeyValuePair<float, RectangleF>> HeldWordGlows(LineTexture tex, long position)
+        {
+            var result = new List<KeyValuePair<float, RectangleF>>();
+            const float fadeOutMs = 600f;
+            for (int ri = 0; ri < tex.Rows.Count; ri++)
+            {
+                Row row = tex.Rows[ri];
+                for (int si = 0; si < row.Segments.Count; si++)
+                {
+                    Segment seg = row.Segments[si];
+                    if (position < seg.StartMs || position > seg.EndMs + fadeOutMs) continue;
+                    float duration = seg.EndMs - seg.StartMs;
+                    float emphasis = Math.Max(0f, Math.Min(1f, (duration - 350f) / 1150f));
+                    if (emphasis <= 0f) continue;
+                    float rise = Math.Min(1f, (position - seg.StartMs) / Math.Min(duration, 700f));
+                    float fall = position > seg.EndMs ? 1f - (position - seg.EndMs) / fadeOutMs : 1f;
+                    float intensity = emphasis * rise * fall;
+                    if (intensity <= 0.01f) continue;
+                    result.Add(new KeyValuePair<float, RectangleF>(intensity,
+                        RectangleF.FromLTRB(seg.Left, row.Top, seg.Right, row.Bottom)));
+                }
+            }
+            result.Sort((x, y) => y.Key.CompareTo(x.Key));
+            return result;
+        }
+
         // region D3D drawing
 
         private void BeginDraw(ID3D11RenderTargetView rtv, int screenWidth, int screenHeight)
@@ -597,7 +669,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             float r, float g, float b, float alpha, float rgbScale,
             float blurTexels, float unsungAlpha, float liftTexels,
             bool sweeping, long position, float featherTexels,
-            int screenWidth, int screenHeight)
+            float glowStrength, float glowRadiusTexels, int screenWidth, int screenHeight)
         {
             if (alpha <= 0f || dst.Z <= 0f || dst.W <= 0f) return;
             var p = new SpriteParams
@@ -623,6 +695,25 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                     p.Rows[i * 4 + 2] = SweepPosition(row, position);
                 }
                 p.Sweep.Y = count;
+            }
+            if (glowStrength > 0.005f)
+            {
+                p.Glow = new Vector4(glowStrength * GlowBase, 0f, 0f, glowRadiusTexels);
+                if (sweeping)
+                {
+                    List<KeyValuePair<float, RectangleF>> held = HeldWordGlows(tex, position);
+                    int n = Math.Min(MaxGlowSegments, held.Count);
+                    for (int i = 0; i < n; i++)
+                    {
+                        RectangleF rect = held[i].Value;
+                        p.GlowSegs[i * 8] = rect.Left;
+                        p.GlowSegs[i * 8 + 1] = rect.Right;
+                        p.GlowSegs[i * 8 + 2] = rect.Top;
+                        p.GlowSegs[i * 8 + 3] = rect.Bottom;
+                        p.GlowSegs[i * 8 + 4] = held[i].Key * glowStrength;
+                    }
+                    p.Glow.Y = n;
+                }
             }
             _context.UpdateSubresource(p, _cb);
             _context.PSSetShaderResource(0, tex.Srv);
@@ -662,30 +753,36 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 : _style.Alignment == "right" ? StringAlignment.Far
                 : StringAlignment.Center;
             float shadowRadius = _style.Shadow ? textPx * 0.22f : 0f;
-            int pad = (int)Math.Ceiling(Math.Max(textPx * 0.2f, shadowRadius * 1.6f));
+            // Room for the drop shadow and the glow halo baked into the texture.
+            int pad = (int)Math.Ceiling(Math.Max(textPx * 0.38f, shadowRadius * 1.6f));
 
             using (var format = (StringFormat)StringFormat.GenericTypographic.Clone())
-            using (var mainFont = new Font(PickFontFamily(mainText + (bgText ?? "")), textPx, _style.Bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel))
-            using (var bgFont = new Font(PickFontFamily(bgText ?? mainText), textPx * 0.72f, FontStyle.Regular, GraphicsUnit.Pixel))
+            // Background vocals use the same weight as the main line, just smaller.
+            using (Font mainFont = CreateFont(mainText + (bgText ?? ""), textPx, _style.Weight))
+            using (Font bgFont = CreateFont(bgText ?? mainText, textPx * 0.72f, _style.Weight))
             using (var measureBmp = new Bitmap(1, 1, PixelFormat.Format32bppArgb))
             using (Graphics mg = Graphics.FromImage(measureBmp))
             {
                 format.Alignment = align;
                 format.LineAlignment = StringAlignment.Near;
                 format.Trimming = StringTrimming.None;
-                format.FormatFlags = (format.FormatFlags | StringFormatFlags.MeasureTrailingSpaces) & ~StringFormatFlags.LineLimit;
+                // No MeasureTrailingSpaces: a space at a wrap point would push right-aligned rows inward.
+                format.FormatFlags = (format.FormatFlags & ~StringFormatFlags.MeasureTrailingSpaces) & ~StringFormatFlags.LineLimit;
                 mg.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-                float mainH = hasMain ? (float)Math.Ceiling(mg.MeasureString(mainText, mainFont, maxWidth, format).Height) : 0f;
-                float bgH = hasBg ? (float)Math.Ceiling(mg.MeasureString(bgText, bgFont, maxWidth, format).Height) : 0f;
+                float mainW = hasMain ? BalancedWrapWidth(mg, mainText, mainFont, maxWidth, format, textPx) : maxWidth;
+                float bgW = hasBg ? BalancedWrapWidth(mg, bgText, bgFont, maxWidth, format, textPx * 0.72f) : maxWidth;
+                float mainH = hasMain ? (float)Math.Ceiling(mg.MeasureString(mainText, mainFont, new SizeF(mainW, 100000f), format).Height) : 0f;
+                float bgH = hasBg ? (float)Math.Ceiling(mg.MeasureString(bgText, bgFont, new SizeF(bgW, 100000f), format).Height) : 0f;
                 float bgGap = hasMain && hasBg ? textPx * 0.15f : 0f;
                 int width = maxWidth + pad * 2;
                 int height = Math.Max(1, (int)Math.Ceiling(mainH + bgGap + bgH) + pad * 2);
                 float shadowPad = shadowRadius * 1.2f;
 
                 var result = new LineTexture { Width = width, Height = height };
-                var mainRect = new RectangleF(pad, pad, maxWidth, mainH + textPx);
-                var bgRect = new RectangleF(pad, pad + mainH + bgGap, maxWidth, bgH + textPx);
+                // The narrower wrap box sits on the aligned side of the full-width column.
+                var mainRect = new RectangleF(pad + AlignOffset(maxWidth, mainW), pad, mainW, mainH + textPx);
+                var bgRect = new RectangleF(pad + AlignOffset(maxWidth, bgW), pad + mainH + bgGap, bgW, bgH + textPx);
 
                 using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
                 {
@@ -708,11 +805,47 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         }
                     }
 
-                    byte[] pixels = ComposePremultiplied(bmp, shadowRadius, textPx * 0.06f);
+                    byte[] pixels = ComposePremultiplied(bmp, shadowRadius, textPx * 0.06f, textPx * GlowRadiusEm);
                     UploadTexture(result, pixels, width, height);
                 }
                 return result;
             }
+        }
+
+        private float AlignOffset(int columnWidth, float boxWidth)
+        {
+            float spare = Math.Max(0f, columnWidth - boxWidth);
+            switch (_style.Alignment)
+            {
+                case "left": return 0f;
+                case "right": return spare;
+                default: return spare / 2f;
+            }
+        }
+
+        /// <summary>
+        /// Width to wrap <paramref name="text"/> at so its rows come out about equally long
+        /// ("how you pick me up, pull 'em down," / "turn me 'round, oh, it just makes sense")
+        /// instead of a full row followed by a short leftover. Never wider than <paramref name="maxWidth"/>.
+        /// </summary>
+        private static float BalancedWrapWidth(Graphics g, string text, Font font, int maxWidth, StringFormat format, float fontPx)
+        {
+            int chars, rows;
+            var unbounded = new SizeF(100000f, 100000f);
+            float single = g.MeasureString(text, font, unbounded, format, out chars, out rows).Width;
+            if (single <= maxWidth) return maxWidth;
+
+            var full = new SizeF(maxWidth, 100000f);
+            g.MeasureString(text, font, full, format, out chars, out rows);
+            int targetRows = Math.Max(1, rows);
+            float width = Math.Min(maxWidth, single / targetRows + fontPx);
+            while (width < maxWidth)
+            {
+                g.MeasureString(text, font, new SizeF(width, 100000f), format, out chars, out rows);
+                if (rows <= targetRows) return (float)Math.Ceiling(width);
+                width += fontPx * 0.5f;
+            }
+            return maxWidth;
         }
 
         /// <summary>
@@ -823,9 +956,10 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
         /// <summary>
         /// Turns the white-on-transparent text bitmap into premultiplied BGRA with a soft drop shadow
-        /// (white text over a blurred black shadow), ready to be tinted in the shader.
+        /// (white text over a blurred black shadow), ready to be tinted in the shader. Red and blue
+        /// hold the text coverage; green holds a wide blur of it, the glow halo the shader adds.
         /// </summary>
-        private static unsafe byte[] ComposePremultiplied(Bitmap bmp, float shadowRadius, float shadowDy)
+        private static unsafe byte[] ComposePremultiplied(Bitmap bmp, float shadowRadius, float shadowDy, float glowRadius)
         {
             int w = bmp.Width;
             int h = bmp.Height;
@@ -865,6 +999,17 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 }
             }
 
+            var glowA = (float[])textA.Clone();
+            {
+                int radius = Math.Max(1, (int)Math.Round(glowRadius / 3f));
+                var tmp = new float[w * h];
+                for (int pass = 0; pass < 3; pass++)
+                {
+                    BoxBlurH(glowA, tmp, w, h, radius);
+                    BoxBlurV(tmp, glowA, w, h, radius);
+                }
+            }
+
             var outBytes = new byte[w * h * 4];
             for (int i = 0; i < w * h; i++)
             {
@@ -874,7 +1019,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 byte c = (byte)Math.Round(Math.Min(1f, ta) * 255f);
                 int o = i * 4;
                 outBytes[o] = c;
-                outBytes[o + 1] = c;
+                outBytes[o + 1] = (byte)Math.Round(Math.Min(1f, glowA[i] * 1.5f) * 255f);
                 outBytes[o + 2] = c;
                 outBytes[o + 3] = (byte)Math.Round(Math.Min(1f, outA) * 255f);
             }
@@ -937,8 +1082,12 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
         private static readonly Dictionary<string, FontFamily> FamilyCache = new Dictionary<string, FontFamily>();
 
-        /// <summary>Picks a UI font that covers the script; GDI+ font fallback for CJK is unreliable.</summary>
-        private static FontFamily PickFontFamily(string text)
+        /// <summary>
+        /// Creates a UI font that covers the script (GDI+ font fallback for CJK is unreliable) at the
+        /// requested weight. GDI+ only knows regular/bold, so lighter and heavier weights use the
+        /// fonts' separate weight families ("Segoe UI Semibold", ...), falling back to regular/bold.
+        /// </summary>
+        private static Font CreateFont(string text, float px, string weight)
         {
             bool hangul = false, kana = false, han = false;
             foreach (char c in text ?? "")
@@ -947,13 +1096,44 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 else if (c >= 0x3040 && c <= 0x30FF) kana = true;
                 else if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0xF900 && c <= 0xFAFF)) han = true;
             }
-            if (hangul) return GetFamily("Malgun Gothic");
-            if (kana) return GetFamily("Yu Gothic UI");
-            if (han) return GetFamily("Microsoft YaHei UI");
-            return GetFamily("Segoe UI");
+            string baseName = hangul ? "Malgun Gothic" : kana ? "Yu Gothic UI" : han ? "Microsoft YaHei UI" : "Segoe UI";
+
+            string variant = null;
+            bool bold;
+            switch (weight)
+            {
+                case "light":
+                    variant = hangul ? "Malgun Gothic Semilight" : baseName + " Light";
+                    bold = false;
+                    break;
+                case "regular":
+                    bold = false;
+                    break;
+                case "semibold":
+                    variant = hangul || han ? null : baseName + " Semibold";
+                    bold = variant == null;
+                    break;
+                case "black":
+                    variant = hangul || han || kana ? null : baseName + " Black";
+                    bold = variant == null;
+                    break;
+                default: // bold
+                    bold = true;
+                    break;
+            }
+
+            FontFamily family = variant != null ? TryGetFamily(variant) : null;
+            if (family == null)
+            {
+                family = TryGetFamily(baseName) ?? FontFamily.GenericSansSerif;
+                // A missing light variant degrades to regular, a missing heavy one to bold.
+                if (variant != null) bold = weight != "light";
+            }
+            FontStyle style = bold && family.IsStyleAvailable(FontStyle.Bold) ? FontStyle.Bold : FontStyle.Regular;
+            return new Font(family, px, style, GraphicsUnit.Pixel);
         }
 
-        private static FontFamily GetFamily(string name)
+        private static FontFamily TryGetFamily(string name)
         {
             lock (FamilyCache)
             {
@@ -965,7 +1145,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 }
                 catch (ArgumentException)
                 {
-                    family = FontFamily.GenericSansSerif;
+                    family = null;
                 }
                 FamilyCache[name] = family;
                 return family;
