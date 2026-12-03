@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
+using System.Text;
 using Vortice.D3DCompiler;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
@@ -91,12 +92,15 @@ namespace DiffuseWindows
 
         private const int MaxSweepRows = 8;
 
-        // Line motion: each line follows its own spring; lines below the active one start later,
+        // Line motion: each line follows its own pair of chained, critically damped springs (a lead
+        // point eases toward the target and the line follows the lead), which gives an S-curve:
+        // a soft start, no overshoot, ~0.45 s to settle. Lines below the active one start later,
         // so a line change ripples down the list instead of scrolling as one block.
-        private const float MoveStiffness = 150f;
-        private const float MoveDamping = 21f;     // slightly under-damped: a small settle
-        private const float ScaleStiffness = 200f;
-        private const float ScaleDamping = 25f;
+        private const float LeadOmega = 24f;
+        private const float MoveOmega = 14f;
+        private const float ScaleOmega = 12f;
+        // Per-60 fps-frame approach rate for alpha, blur and glow fades.
+        private const double FadeRate = 0.09;
         private const float StaggerSeconds = 0.05f;
         private const float InactiveScale = 0.94f;
         // Glow: a soft halo (baked blur of the glyphs) added around sung text. Every sung word gets
@@ -131,7 +135,7 @@ namespace DiffuseWindows
 
         private sealed class LineAnim
         {
-            public float Y, VelocityY, SpringTargetY, PendingY;
+            public float Y, VelocityY, LeadY, LeadVelocity, SpringTargetY, PendingY;
             public float Delay;
             public float Scale = InactiveScale, VelocityScale;
             public float Blur;
@@ -289,6 +293,18 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         private float _visibility;
         // Singer -> 0 (primary side) or 1 (opposite side); empty unless the song has 2+ singers.
         private readonly Dictionary<string, int> _agentSide = new Dictionary<string, int>(StringComparer.Ordinal);
+        // Indexes (into _lines) of "(…)" responses split off into their own opposite-side line.
+        private readonly HashSet<int> _responseLines = new HashSet<int>();
+        // Waiting dots (intro / instrumental break); _dotsSlot is the line they follow (-1 = intro).
+        private const int NoDots = int.MinValue;
+        private const long IntroDotsMinMs = 3000;
+        private const long GapDotsMinMs = 7000;
+        private int _dotsSlot = NoDots;
+        private float _dotsY, _dotsVelocity, _dotsLead, _dotsLeadVelocity, _dotsLevel;
+        private long _dotsFrom, _dotsTo;
+        private string _dotsAlign = "left";
+        private LineTexture _dotTexture;
+        private float _dotTexturePx;
 
         public WallpaperLyricsOverlay(ID3D11Device device, ID3D11DeviceContext context)
         {
@@ -322,6 +338,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             ClearTextures();
             _anim.Clear();
             _anchorIndex = -1;
+            _responseLines.Clear();
 
             // Singers alternate sides in order of first appearance; lines without a singer (or
             // sung by a group) stay on the primary side.
@@ -335,11 +352,103 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             {
                 for (int i = 0; i < order.Count; i++) _agentSide[order[i]] = i % 2;
             }
+            else
+            {
+                SplitResponses();
+            }
         }
 
+        /// <summary>
+        /// Lyrics without singer data still carry other voices as "(…)" parts, e.g.
+        /// "Like the grapes that thrive on the vine (Oye, Mariano's on his way)". When that part is a
+        /// different phrase rather than an echo of the line, it becomes a line of its own on the
+        /// opposite side, so the voices answer each other like an Apple Music duet.
+        /// </summary>
+        private void SplitResponses()
+        {
+            var result = new List<LyricsLine>(_lines.Count + 8);
+            var responses = new HashSet<LyricsLine>();
+            foreach (LyricsLine line in _lines)
+            {
+                if (string.IsNullOrWhiteSpace(line.Background) || !IsResponse(line.Text, line.Background))
+                {
+                    result.Add(line);
+                    continue;
+                }
+
+                LyricsLine main = line.Clone();
+                main.Background = null;
+                main.BackgroundWords = new List<LyricsWord>();
+                main.BackgroundTimestamp = 0;
+                main.BackgroundEndTimestamp = 0;
+
+                long start = line.BackgroundWords.Count > 0 ? line.BackgroundWords[0].StartTimeMs
+                    : line.BackgroundTimestamp > 0 ? line.BackgroundTimestamp : line.Timestamp;
+                long end = line.BackgroundEndTimestamp > start ? line.BackgroundEndTimestamp : line.EndTimestamp;
+                var response = new LyricsLine
+                {
+                    Timestamp = Math.Max(start, line.Timestamp),
+                    EndTimestamp = end,
+                    Text = line.Background,
+                    Words = new List<LyricsWord>(line.BackgroundWords),
+                };
+                result.Add(main);
+                result.Add(response);
+                responses.Add(response);
+            }
+            if (responses.Count == 0) return;
+
+            // Keep the list in start order (the active-line search depends on it); ties keep the
+            // main line first.
+            var indexed = new List<KeyValuePair<int, LyricsLine>>(result.Count);
+            for (int i = 0; i < result.Count; i++) indexed.Add(new KeyValuePair<int, LyricsLine>(i, result[i]));
+            indexed.Sort((x, y) =>
+            {
+                int c = x.Value.Timestamp.CompareTo(y.Value.Timestamp);
+                return c != 0 ? c : x.Key.CompareTo(y.Key);
+            });
+            _lines = new List<LyricsLine>(indexed.Count);
+            foreach (KeyValuePair<int, LyricsLine> kv in indexed)
+            {
+                if (responses.Contains(kv.Value)) _responseLines.Add(_lines.Count);
+                _lines.Add(kv.Value);
+            }
+        }
+
+        private static readonly HashSet<string> Vocalizations = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "oh", "ohh", "ooh", "oooh", "ah", "ahh", "aah", "uh", "uhh", "mm", "mmm", "hmm", "la", "na", "da",
+            "yeah", "yeh", "yea", "ya", "woah", "whoa", "woo", "ooo", "hey", "ay", "ayy", "eh", "ha", "huh", "no",
+        };
+
+        /// <summary>True when <paramref name="background"/> is its own phrase, not an echo or ad-lib of the line.</summary>
+        private static bool IsResponse(string main, string background)
+        {
+            var mainWords = new HashSet<string>(WordsOf(main), StringComparer.Ordinal);
+            int content = 0, echoed = 0;
+            foreach (string w in WordsOf(background))
+            {
+                if (Vocalizations.Contains(w)) continue;
+                content++;
+                if (mainWords.Contains(w)) echoed++;
+            }
+            return content > 0 && echoed * 2 < content;
+        }
+
+        private static IEnumerable<string> WordsOf(string text)
+        {
+            var sb = new StringBuilder();
+            foreach (char ch in (text ?? "").ToLowerInvariant() + " ")
+            {
+                if (char.IsLetterOrDigit(ch) || ch == '\'' || ch == '’') { sb.Append(ch == '’' ? '\'' : ch); continue; }
+                if (sb.Length > 0) { yield return sb.ToString(); sb.Clear(); }
+            }
+        }
+
+        /// <summary>True when lines sit on two sides of the column (a duet or split-off responses).</summary>
         private bool IsDuet
         {
-            get { return _agentSide.Count > 0; }
+            get { return _agentSide.Count > 0 || _responseLines.Count > 0; }
         }
 
         /// <summary>Alignment of one line: the user's alignment, or its singer's side in a duet.</summary>
@@ -348,6 +457,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             if (!IsDuet) return _style.Alignment;
             string primary = _style.Alignment == "right" ? "right" : "left";
             string secondary = primary == "right" ? "left" : "right";
+            if (_responseLines.Contains(index)) return secondary;
             string agent = _lines[index].Agent;
             int side;
             return agent != null && _agentSide.TryGetValue(agent, out side) && side == 1 ? secondary : primary;
@@ -420,6 +530,39 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             foreach (int i in activeSet) anchor = Math.Min(anchor, i);
             float gap = textPx * 0.45f;
 
+            // Instrumental intro or long break: Apple Music's three dots take the active slot,
+            // between the last sung line and the next one.
+            int dotsAfter = NoDots;
+            long dotsFrom = 0, dotsTo = 0;
+            if (active < 0)
+            {
+                if (_lines[0].Timestamp >= IntroDotsMinMs)
+                {
+                    dotsAfter = -1;
+                    dotsTo = _lines[0].Timestamp;
+                }
+            }
+            else if (active + 1 < _lines.Count)
+            {
+                long end = 0;
+                for (int i = active; i >= 0 && i >= active - MaxOverlapLines; i--)
+                {
+                    end = Math.Max(end, Math.Max(_lines[i].EndTimestamp, _lines[i].BackgroundEndTimestamp));
+                }
+                long next = _lines[active + 1].Timestamp;
+                if (end > _lines[active].Timestamp && next - end >= GapDotsMinMs && position >= end + 400)
+                {
+                    dotsAfter = active;
+                    dotsFrom = end + 400;
+                    dotsTo = next;
+                }
+            }
+            if (dotsAfter != NoDots)
+            {
+                activeSet.Clear();
+                anchor = dotsAfter + 1;
+            }
+
             bool anchorChanged = false;
             float enterShift = 0f;
             int direction = 0;
@@ -449,9 +592,23 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             LineTexture anchorTex = ObtainTexture(anchor, textPx, maxWidth);
             if (anchorTex == null) return;
             float vpos = Math.Max(0.05f, Math.Min(0.95f, _style.VerticalPosition));
-            float anchorTop = screenHeight * vpos - anchorTex.Height / 2f;
+            float anchorTop;
+            float cursor;
+            float dotsTop = 0f;
+            if (dotsAfter != NoDots)
+            {
+                // The dots sit centred on the active slot; the next line waits just below them.
+                float dotsH = DotsBlockHeight(textPx);
+                dotsTop = screenHeight * vpos - dotsH / 2f;
+                anchorTop = dotsTop + dotsH + gap;
+                cursor = dotsTop;
+            }
+            else
+            {
+                anchorTop = screenHeight * vpos - anchorTex.Height / 2f;
+                cursor = anchorTop;
+            }
             tops[anchor] = anchorTop;
-            float cursor = anchorTop;
             for (int i = anchor - 1; i >= first; i--)
             {
                 LineTexture tex = ObtainTexture(i, textPx, maxWidth);
@@ -480,7 +637,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 rgbScale = hdrPaperWhite;
             }
             float globalAlpha = Math.Max(0f, Math.Min(1f, _style.Opacity)) * _visibility;
-            float fade = 1f - (float)Math.Pow(1.0 - 0.15, dt * 60.0);
+            float fade = 1f - (float)Math.Pow(1.0 - FadeRate, dt * 60.0);
 
             BeginDraw(rtv, screenWidth, screenHeight);
             try
@@ -503,7 +660,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                     if (!_anim.TryGetValue(index, out a))
                     {
                         float startY = targetY + (anchorChanged ? enterShift : 0f);
-                        a = new LineAnim { Y = startY, SpringTargetY = startY, PendingY = targetY, Delay = anchorChanged ? stagger : 0f };
+                        a = new LineAnim { Y = startY, LeadY = startY, SpringTargetY = startY, PendingY = targetY, Delay = anchorChanged ? stagger : 0f };
                         if (isActive) a.Scale = 1f;
                         _anim[index] = a;
                     }
@@ -515,8 +672,9 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
                     if (a.Delay > 0f) a.Delay -= dt;
                     if (a.Delay <= 0f) a.SpringTargetY = a.PendingY;
-                    StepSpring(ref a.Y, ref a.VelocityY, a.SpringTargetY, MoveStiffness, MoveDamping, dt);
-                    StepSpring(ref a.Scale, ref a.VelocityScale, isActive ? 1f : InactiveScale, ScaleStiffness, ScaleDamping, dt);
+                    StepSpring(ref a.LeadY, ref a.LeadVelocity, a.SpringTargetY, LeadOmega * LeadOmega, 2f * LeadOmega, dt);
+                    StepSpring(ref a.Y, ref a.VelocityY, a.LeadY, MoveOmega * MoveOmega, 2f * MoveOmega, dt);
+                    StepSpring(ref a.Scale, ref a.VelocityScale, isActive ? 1f : InactiveScale, ScaleOmega * ScaleOmega, 2f * ScaleOmega, dt);
 
                     float targetAlpha;
                     if (isActive) targetAlpha = 1f;
@@ -548,6 +706,9 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         sweeping ? SungDimAlpha : 1f, textPx * 0.05f, sweeping, position, textPx * 0.6f,
                         _style.Glow * a.GlowLevel, textPx * GlowRadiusEm, screenWidth, screenHeight);
                 }
+
+                DrawDots(dotsAfter, dotsTop, dotsFrom, dotsTo, position, dt, textPx, margin, maxWidth,
+                    r, g, b, rgbScale, globalAlpha, screenWidth, screenHeight);
             }
             finally
             {
@@ -555,6 +716,136 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             }
 
             EvictTextures(anchor - context - 3, Math.Max(anchor + context + 3, last + 2));
+        }
+
+        private static float DotSize(float textPx)
+        {
+            return textPx * 0.6f;
+        }
+
+        private static float DotsBlockHeight(float textPx)
+        {
+            return textPx * 1.25f;
+        }
+
+        /// <summary>
+        /// Apple Music style waiting dots: three dots fill in one after another over the intro or
+        /// break, breathe gently, then swell and shrink away just before the next line.
+        /// </summary>
+        private void DrawDots(int dotsAfter, float dotsTop, long from, long to, long position, float dt,
+            float textPx, float margin, int maxWidth, float r, float g, float b, float rgbScale,
+            float globalAlpha, int screenWidth, int screenHeight)
+        {
+            bool showing = dotsAfter != NoDots;
+            if (showing)
+            {
+                if (_dotsSlot != dotsAfter || _dotsLevel <= 0.01f)
+                {
+                    // A new intro/break: appear in place (the lines move around them).
+                    _dotsSlot = dotsAfter;
+                    _dotsY = _dotsLead = dotsTop;
+                    _dotsVelocity = _dotsLeadVelocity = 0f;
+                }
+                _dotsFrom = from;
+                _dotsTo = to;
+                _dotsAlign = LineAlign(Math.Min(_lines.Count - 1, dotsAfter + 1));
+                StepSpring(ref _dotsLead, ref _dotsLeadVelocity, dotsTop, LeadOmega * LeadOmega, 2f * LeadOmega, dt);
+                StepSpring(ref _dotsY, ref _dotsVelocity, _dotsLead, MoveOmega * MoveOmega, 2f * MoveOmega, dt);
+            }
+            // Fade in over ~0.3 s; once the line starts, the exit below has already shrunk them.
+            float rate = 1f - (float)Math.Pow(1.0 - 0.12, dt * 60.0);
+            _dotsLevel += ((showing ? 1f : 0f) - _dotsLevel) * rate;
+            if (_dotsLevel < 0.01f) { _dotsSlot = NoDots; return; }
+
+            long span = Math.Max(1, _dotsTo - _dotsFrom);
+            const long ExitMs = 650;
+            float progress = Clamp01((position - _dotsFrom) / (float)Math.Max(1, span - ExitMs));
+            // Breathing, then a short swell and shrink right before the line comes in.
+            float breathe = 1f + 0.07f * (float)Math.Sin(position / 1000.0 * Math.PI * 2.0 / 2.4);
+            float exitT = Clamp01((position - (_dotsTo - ExitMs)) / (float)ExitMs);
+            float exitScale = exitT < 0.35f
+                ? 1f + 0.18f * SmoothStep(exitT / 0.35f)
+                : 1.18f * (1f - SmoothStep((exitT - 0.35f) / 0.65f));
+            float groupScale = breathe * exitScale * (0.6f + 0.4f * _dotsLevel);
+            float groupAlpha = _dotsLevel * (1f - SmoothStep(Math.Max(0f, exitT - 0.5f) / 0.5f));
+            if (groupScale <= 0.01f || groupAlpha <= 0.01f) return;
+
+            LineTexture dot = ObtainDotTexture(textPx);
+            if (dot == null) return;
+            float size = DotSize(textPx);
+            float spacing = size * 0.55f;
+            float groupWidth = 3f * size + 2f * spacing;
+            float columnLeft;
+            switch (_style.Alignment)
+            {
+                case "left": columnLeft = margin; break;
+                case "right": columnLeft = screenWidth - margin - maxWidth; break;
+                default: columnLeft = (screenWidth - maxWidth) / 2f; break;
+            }
+            // Grow from the aligned edge, like the lines do.
+            float originX = _dotsAlign == "left" ? columnLeft
+                : _dotsAlign == "right" ? columnLeft + maxWidth
+                : columnLeft + maxWidth / 2f;
+            float groupLeft = _dotsAlign == "left" ? columnLeft
+                : _dotsAlign == "right" ? columnLeft + maxWidth - groupWidth
+                : columnLeft + (maxWidth - groupWidth) / 2f;
+            float centerY = _dotsY + DotsBlockHeight(textPx) / 2f;
+            float texScale = dot.Height / (float)Math.Max(1, dot.Width); // square, kept for clarity
+
+            for (int k = 0; k < 3; k++)
+            {
+                float fill = SmoothStep(Clamp01(progress * 3f - k));
+                float alpha = (0.28f + 0.72f * fill) * groupAlpha * globalAlpha;
+                float cx = groupLeft + size / 2f + k * (size + spacing);
+                cx = originX + (cx - originX) * groupScale;
+                float drawn = dot.Width * groupScale;
+                var dst = new Vector4(cx - drawn / 2f, centerY - drawn / 2f, drawn, drawn * texScale);
+                DrawLine(dot, dst, r, g, b, alpha, rgbScale, 0f, 1f, 0f, false, position, 0f,
+                    _style.Glow * fill * 0.8f, textPx * GlowRadiusEm, screenWidth, screenHeight);
+            }
+        }
+
+        private LineTexture ObtainDotTexture(float textPx)
+        {
+            if (_dotTexture != null && _dotTexturePx == textPx) return _dotTexture;
+            if (_dotTexture != null) { try { _dotTexture.Dispose(); } catch { } _dotTexture = null; }
+            try
+            {
+                float size = DotSize(textPx);
+                float shadowRadius = _style.Shadow ? textPx * 0.22f : 0f;
+                int pad = (int)Math.Ceiling(Math.Max(textPx * 0.38f, shadowRadius * 1.6f));
+                int side = (int)Math.Ceiling(size) + pad * 2;
+                var tex = new LineTexture { Width = side, Height = side, Align = "center" };
+                using (var bmp = new Bitmap(side, side, PixelFormat.Format32bppArgb))
+                {
+                    using (Graphics gr = Graphics.FromImage(bmp))
+                    {
+                        gr.Clear(Color.Transparent);
+                        gr.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                        gr.FillEllipse(Brushes.White, pad, pad, size, size);
+                    }
+                    byte[] pixels = ComposePremultiplied(bmp, shadowRadius, textPx * 0.06f, textPx * GlowRadiusEm);
+                    UploadTexture(tex, pixels, side, side);
+                }
+                _dotTexture = tex;
+                _dotTexturePx = textPx;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Lyrics dot texture failed", ex);
+            }
+            return _dotTexture;
+        }
+
+        private static float Clamp01(float v)
+        {
+            return v < 0f ? 0f : v > 1f ? 1f : v;
+        }
+
+        private static float SmoothStep(float t)
+        {
+            t = Clamp01(t);
+            return t * t * (3f - 2f * t);
         }
 
         /// <summary>Damped spring step (semi-implicit Euler, sub-stepped for stability).</summary>
@@ -1232,6 +1523,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 try { tex.Dispose(); } catch { }
             }
             _textures.Clear();
+            if (_dotTexture != null) { try { _dotTexture.Dispose(); } catch { } _dotTexture = null; }
             _layoutKey = "";
         }
 
