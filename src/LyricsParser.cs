@@ -299,15 +299,50 @@ namespace DiffuseWindows
             return output;
         }
 
-        private static LyricsLine SplitTrailingBackground(string lineText, List<LyricsWord> words)
+        /// <summary>
+        /// Splits trailing backing vocals — one or more "(…)" groups at the end of the line — into
+        /// the background row. Several groups ("…back (it was our wedding day) (we were getting
+        /// ready)") are joined with a space.
+        /// </summary>
+        internal static LyricsLine SplitTrailingBackground(string lineText, List<LyricsWord> words)
         {
             if (!lineText.EndsWith(")", StringComparison.Ordinal)) return null;
-            int openIdx = lineText.LastIndexOf('(');
+            // Walk back over the run of trailing groups.
+            int openIdx = -1;
+            int end = lineText.Length;
+            while (end > 0 && lineText[end - 1] == ')')
+            {
+                int open = lineText.LastIndexOf('(', end - 1);
+                if (open < 0 || lineText.IndexOf(')', open, end - 1 - open) >= 0) break; // unbalanced
+                openIdx = open;
+                end = open;
+                while (end > 0 && char.IsWhiteSpace(lineText[end - 1])) end--;
+            }
             if (openIdx <= 1) return null;
             string mainPart = lineText.Substring(0, openIdx).TrimEnd();
-            string inner = lineText.Substring(openIdx + 1, lineText.Length - openIdx - 2);
-            string bgRaw = inner.Trim();
-            if (mainPart.Length == 0 || bgRaw.Length == 0) return null;
+            if (mainPart.Length == 0) return null;
+
+            // Background text without the parentheses (whitespace collapsed); map every kept
+            // character back so word offsets follow.
+            var bgBuilder = new StringBuilder();
+            var map = new int[lineText.Length + 1];
+            for (int i = 0; i < map.Length; i++) map[i] = -1;
+            for (int i = openIdx; i < lineText.Length; i++)
+            {
+                char c = lineText[i];
+                if (c == '(' || c == ')') { map[i] = bgBuilder.Length; continue; }
+                if (char.IsWhiteSpace(c))
+                {
+                    map[i] = bgBuilder.Length;
+                    if (bgBuilder.Length > 0 && bgBuilder[bgBuilder.Length - 1] != ' ') bgBuilder.Append(' ');
+                    continue;
+                }
+                map[i] = bgBuilder.Length;
+                bgBuilder.Append(c);
+            }
+            map[lineText.Length] = bgBuilder.Length;
+            string bgRaw = bgBuilder.ToString().TrimEnd();
+            if (bgRaw.Length == 0) return null;
 
             var mainWords = new List<LyricsWord>();
             for (int i = 0; i < words.Count; i++)
@@ -315,14 +350,15 @@ namespace DiffuseWindows
                 if (words[i].EndOffset <= mainPart.Length) mainWords.Add(words[i]);
             }
 
-            int bgTrimShift = openIdx + 1 + Math.Max(0, IndexOfNonWhitespace(inner));
             var bgWords = new List<LyricsWord>();
             for (int i = 0; i < words.Count; i++)
             {
                 LyricsWord w = words[i];
                 if (w.StartOffset < openIdx) continue;
-                int s = Clamp(w.StartOffset - bgTrimShift, 0, bgRaw.Length);
-                int e = Clamp(w.EndOffset - bgTrimShift, 0, bgRaw.Length);
+                int s = Clamp(map[Clamp(w.StartOffset, 0, lineText.Length)], 0, bgRaw.Length);
+                int e = Clamp(map[Clamp(w.EndOffset, 0, lineText.Length)], 0, bgRaw.Length);
+                // Word ranges ending on a ")" stop before it.
+                while (e > s && (bgRaw[e - 1] == ' ')) e--;
                 if (e > s) bgWords.Add(w.WithOffsets(s, e));
             }
 

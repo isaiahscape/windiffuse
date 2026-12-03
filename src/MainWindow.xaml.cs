@@ -105,6 +105,7 @@ namespace DiffuseWindows
             LyricsPositionSlider.ValueChanged += OnSliderValueChanged;
             LyricsOpacitySlider.ValueChanged += OnSliderValueChanged;
             LyricsGlowSlider.ValueChanged += OnSliderValueChanged;
+            LyricsOffsetSlider.ValueChanged += OnSliderValueChanged;
 
             LiveBeatsToggle.Toggled += OnSettingControlChanged;
             PreservePauseToggle.Toggled += OnSettingControlChanged;
@@ -477,6 +478,7 @@ namespace DiffuseWindows
                 LyricsShadowToggle.IsOn = _settings.WallpaperLyricsShadow;
                 SelectComboByTag(LyricsWeightCombo, _settings.WallpaperLyricsWeight, 3);
                 LyricsGlowSlider.Value = _settings.WallpaperLyricsGlow;
+                LyricsOffsetSlider.Value = _settings.WallpaperLyricsOffsetMs;
                 LyricsHidePausedToggle.IsOn = _settings.WallpaperLyricsHideWhenPaused;
                 ApplyLyricsPanelState();
 
@@ -512,6 +514,7 @@ namespace DiffuseWindows
             LyricsSizeValueText.Text = string.Format("{0:0}", LyricsSizeSlider.Value);
             LyricsPositionValueText.Text = string.Format("{0}%", (int)Math.Round(LyricsPositionSlider.Value * 100.0));
             LyricsOpacityValueText.Text = string.Format("{0}%", (int)Math.Round(LyricsOpacitySlider.Value * 100.0));
+            LyricsOffsetValueText.Text = string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0}{1:0.00} s", LyricsOffsetSlider.Value > 0 ? "+" : "", LyricsOffsetSlider.Value / 1000.0);
             LyricsGlowValueText.Text = LyricsGlowSlider.Value < 0.005 ? "Off" : string.Format("{0}%", (int)Math.Round(LyricsGlowSlider.Value * 100.0));
         }
 
@@ -586,6 +589,7 @@ namespace DiffuseWindows
             _settings.WallpaperLyricsShadow = LyricsShadowToggle.IsOn;
             _settings.WallpaperLyricsWeight = ComboTag(LyricsWeightCombo, "bold");
             _settings.WallpaperLyricsGlow = (float)LyricsGlowSlider.Value;
+            _settings.WallpaperLyricsOffsetMs = (int)Math.Round(LyricsOffsetSlider.Value);
             _settings.WallpaperLyricsHideWhenPaused = LyricsHidePausedToggle.IsOn;
             ApplyLyricsPanelState();
             _settings.UseVSync = VSyncToggle.IsOn;

@@ -49,6 +49,8 @@ namespace DiffuseWindows
         [DataMember] public string WallpaperLyricsWeight = "bold";
         /// <summary>Glow around sung words, 0 = off.</summary>
         [DataMember] public float WallpaperLyricsGlow = 0.6f;
+        /// <summary>Lyrics timing shift in ms; positive shows lyrics earlier.</summary>
+        [DataMember] public int WallpaperLyricsOffsetMs = 0;
         [DataMember] public bool WallpaperLyricsHideWhenPaused = false;
 
         public static readonly string[] LyricsWeights = { "light", "regular", "semibold", "bold", "black" };
@@ -73,6 +75,7 @@ namespace DiffuseWindows
             WallpaperLyricsBold = true;
             WallpaperLyricsWeight = ""; // filled from WallpaperLyricsBold in Clamp() for older files
             WallpaperLyricsGlow = 0.6f;
+            WallpaperLyricsOffsetMs = 0;
             WallpaperLyricsHideWhenPaused = false;
         }
 
@@ -139,6 +142,7 @@ namespace DiffuseWindows
             }
             WallpaperLyricsBold = WallpaperLyricsWeight == "semibold" || WallpaperLyricsWeight == "bold" || WallpaperLyricsWeight == "black";
             WallpaperLyricsGlow = ClampFloat(WallpaperLyricsGlow, 0f, 1f);
+            WallpaperLyricsOffsetMs = Math.Max(-3000, Math.Min(3000, WallpaperLyricsOffsetMs));
             if (CustomPalettePath == null) CustomPalettePath = "";
         }
 

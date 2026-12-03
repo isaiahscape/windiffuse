@@ -34,6 +34,8 @@ namespace DiffuseWindows
         public string Weight = "bold";
         /// <summary>Glow around sung words, 0 = off, 1 = strongest.</summary>
         public float Glow = 0.6f;
+        /// <summary>Shifts lyrics timing; positive shows lyrics earlier.</summary>
+        public int OffsetMs;
         public bool HideWhenPaused;
 
         public static WallpaperLyricsStyle FromSettings(AppSettings s, Color paletteColor)
@@ -51,6 +53,7 @@ namespace DiffuseWindows
                 Shadow = s.WallpaperLyricsShadow,
                 Weight = s.WallpaperLyricsWeight,
                 Glow = s.WallpaperLyricsGlow,
+                OffsetMs = s.WallpaperLyricsOffsetMs,
                 HideWhenPaused = s.WallpaperLyricsHideWhenPaused
             };
         }
@@ -69,6 +72,7 @@ namespace DiffuseWindows
                    Shadow == o.Shadow &&
                    Weight == o.Weight &&
                    Glow == o.Glow &&
+                   OffsetMs == o.OffsetMs &&
                    HideWhenPaused == o.HideWhenPaused;
         }
     }
@@ -100,6 +104,11 @@ namespace DiffuseWindows
         private const int MaxGlowSegments = 4;
         private const float GlowRadiusEm = 0.3f;
         private const float GlowBase = 0.35f;
+        // Duets: each singer's lines sit on one side of the column (Apple Music style) and wrap
+        // narrower than the column so the sides read apart.
+        private const float DuetWrapFraction = 0.8f;
+        // How far back a still-sounding line can stay lit next to the newest one.
+        private const int MaxOverlapLines = 3;
         private const float SideColumnFraction = 0.5f;  // max column width for left/right alignment (long lines wrap to two rows)
         private const float SungDimAlpha = 0.5f;  // unsung part of the active line
 
@@ -251,6 +260,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             public ID3D11ShaderResourceView Srv;
             public int Width;
             public int Height;
+            public string Align = "center";
             public List<Row> Rows = new List<Row>();
 
             public void Dispose()
@@ -277,6 +287,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         private string _layoutKey = "";
         private int _anchorIndex = -1;
         private float _visibility;
+        // Singer -> 0 (primary side) or 1 (opposite side); empty unless the song has 2+ singers.
+        private readonly Dictionary<string, int> _agentSide = new Dictionary<string, int>(StringComparer.Ordinal);
 
         public WallpaperLyricsOverlay(ID3D11Device device, ID3D11DeviceContext context)
         {
@@ -310,6 +322,35 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             ClearTextures();
             _anim.Clear();
             _anchorIndex = -1;
+
+            // Singers alternate sides in order of first appearance; lines without a singer (or
+            // sung by a group) stay on the primary side.
+            _agentSide.Clear();
+            var order = new List<string>();
+            foreach (LyricsLine line in _lines)
+            {
+                if (line.Agent != null && !order.Contains(line.Agent)) order.Add(line.Agent);
+            }
+            if (order.Count >= 2)
+            {
+                for (int i = 0; i < order.Count; i++) _agentSide[order[i]] = i % 2;
+            }
+        }
+
+        private bool IsDuet
+        {
+            get { return _agentSide.Count > 0; }
+        }
+
+        /// <summary>Alignment of one line: the user's alignment, or its singer's side in a duet.</summary>
+        private string LineAlign(int index)
+        {
+            if (!IsDuet) return _style.Alignment;
+            string primary = _style.Alignment == "right" ? "right" : "left";
+            string secondary = primary == "right" ? "left" : "right";
+            string agent = _lines[index].Agent;
+            int side;
+            return agent != null && _agentSide.TryGetValue(agent, out side) && side == 1 ? secondary : primary;
         }
 
         public void SetStyle(WallpaperLyricsStyle style)
@@ -363,7 +404,20 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             {
                 if (_lines[i].Timestamp <= position) { active = i; break; }
             }
+
+            // Several lines can sound at once (duets, call-and-response, overlapping parts): the
+            // newest started line plus any earlier one that has not finished yet. The list scrolls
+            // to the earliest of them, like Apple Music.
+            var activeSet = new HashSet<int>();
+            if (active >= 0 && !IsInGap(active, position)) activeSet.Add(active);
+            for (int i = active - 1; i >= 0 && i >= active - MaxOverlapLines; i--)
+            {
+                LyricsLine prev = _lines[i];
+                long end = Math.Max(prev.EndTimestamp, prev.BackgroundEndTimestamp);
+                if (end > prev.Timestamp && position < end) activeSet.Add(i);
+            }
             int anchor = Math.Max(0, active);
+            foreach (int i in activeSet) anchor = Math.Min(anchor, i);
             float gap = textPx * 0.45f;
 
             bool anchorChanged = false;
@@ -386,10 +440,9 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 }
             }
 
-            bool highlightActive = active >= 0 && !IsInGap(active, position);
             int context = Math.Max(0, Math.Min(3, _style.ContextLines));
             int first = Math.Max(0, anchor - context - 1);
-            int last = Math.Min(_lines.Count - 1, anchor + context + 1);
+            int last = Math.Min(_lines.Count - 1, Math.Max(anchor + context + 1, active + 1));
 
             // Target layout around the anchor line (y-down screen coordinates, unscaled heights).
             var tops = new Dictionary<int, float>();
@@ -439,7 +492,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                     LineTexture tex;
                     if (!_textures.TryGetValue(index, out tex)) continue;
                     int distance = Math.Abs(index - anchor);
-                    bool isActive = distance == 0 && highlightActive;
+                    bool isActive = activeSet.Contains(index);
 
                     // Delay grows with distance in the direction of travel, so the list ripples.
                     float stagger = direction > 0 ? Math.Max(0, index - anchor) * StaggerSeconds
@@ -479,8 +532,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                     float x = LineX(screenWidth, margin, maxWidth, tex);
                     float s = a.Scale;
                     int pad = (tex.Width - maxWidth) / 2;
-                    float originX = _style.Alignment == "left" ? x + pad
-                        : _style.Alignment == "right" ? x + tex.Width - pad
+                    float originX = tex.Align == "left" ? x + pad
+                        : tex.Align == "right" ? x + tex.Width - pad
                         : x + tex.Width / 2f;
                     float originY = a.Y + tex.Height / 2f;
                     var dst = new Vector4(
@@ -489,7 +542,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         tex.Width * s,
                         tex.Height * s);
 
-                    bool sweeping = index == active && isActive && _style.WordSweep && HasSegments(tex);
+                    bool sweeping = isActive && _style.WordSweep && HasSegments(tex);
                     float lineAlpha = a.Alpha * globalAlpha;
                     DrawLine(tex, dst, r, g, b, lineAlpha, rgbScale, a.Blur / Math.Max(0.1f, s),
                         sweeping ? SungDimAlpha : 1f, textPx * 0.05f, sweeping, position, textPx * 0.6f,
@@ -501,7 +554,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 EndDraw();
             }
 
-            EvictTextures(anchor - context - 3, anchor + context + 3);
+            EvictTextures(anchor - context - 3, Math.Max(anchor + context + 3, last + 2));
         }
 
         /// <summary>Damped spring step (semi-implicit Euler, sub-stepped for stability).</summary>
@@ -525,14 +578,17 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
         private float LineX(int screenWidth, float margin, int maxWidth, LineTexture tex)
         {
-            // Textures span the full text width (plus padding) with alignment baked in.
+            // Every texture spans the whole column (plus padding) with its line's alignment baked
+            // in, so all lines share the column's left edge.
             int pad = (tex.Width - maxWidth) / 2;
+            float columnLeft;
             switch (_style.Alignment)
             {
-                case "left": return (float)Math.Round(margin - pad);
-                case "right": return (float)Math.Round(screenWidth - margin - maxWidth - pad);
-                default: return (float)Math.Round((screenWidth - tex.Width) / 2f);
+                case "left": columnLeft = margin; break;
+                case "right": columnLeft = screenWidth - margin - maxWidth; break;
+                default: columnLeft = (screenWidth - maxWidth) / 2f; break;
             }
+            return (float)Math.Round(columnLeft - pad);
         }
 
         private static bool HasSegments(LineTexture tex)
@@ -543,7 +599,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
         private long CurrentPositionMs()
         {
-            long pos = _timeline.PositionAt(DateTime.UtcNow);
+            long pos = _timeline.PositionAt(DateTime.UtcNow) + _style.OffsetMs;
             return _timeline.IsPlaying ? pos + LookaheadMs : pos;
         }
 
@@ -730,7 +786,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             LineTexture created = null;
             try
             {
-                created = CreateLineTexture(_lines[index], textPx, maxWidth);
+                created = CreateLineTexture(_lines[index], LineAlign(index), textPx, maxWidth);
             }
             catch (Exception ex)
             {
@@ -741,7 +797,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             return created;
         }
 
-        private LineTexture CreateLineTexture(LyricsLine line, float textPx, int maxWidth)
+        private LineTexture CreateLineTexture(LyricsLine line, string lineAlign, float textPx, int maxWidth)
         {
             string mainText = line.Text ?? "";
             string bgText = line.Background;
@@ -749,9 +805,10 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             bool hasBg = !string.IsNullOrWhiteSpace(bgText);
             if (!hasMain && !hasBg) return null;
 
-            StringAlignment align = _style.Alignment == "left" ? StringAlignment.Near
-                : _style.Alignment == "right" ? StringAlignment.Far
+            StringAlignment align = lineAlign == "left" ? StringAlignment.Near
+                : lineAlign == "right" ? StringAlignment.Far
                 : StringAlignment.Center;
+            int wrapMax = IsDuet ? (int)(maxWidth * DuetWrapFraction) : maxWidth;
             float shadowRadius = _style.Shadow ? textPx * 0.22f : 0f;
             // Room for the drop shadow and the glow halo baked into the texture.
             int pad = (int)Math.Ceiling(Math.Max(textPx * 0.38f, shadowRadius * 1.6f));
@@ -770,8 +827,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 format.FormatFlags = (format.FormatFlags & ~StringFormatFlags.MeasureTrailingSpaces) & ~StringFormatFlags.LineLimit;
                 mg.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-                float mainW = hasMain ? BalancedWrapWidth(mg, mainText, mainFont, maxWidth, format, textPx) : maxWidth;
-                float bgW = hasBg ? BalancedWrapWidth(mg, bgText, bgFont, maxWidth, format, textPx * 0.72f) : maxWidth;
+                float mainW = hasMain ? BalancedWrapWidth(mg, mainText, mainFont, wrapMax, format, textPx) : wrapMax;
+                float bgW = hasBg ? BalancedWrapWidth(mg, bgText, bgFont, wrapMax, format, textPx * 0.72f) : wrapMax;
                 float mainH = hasMain ? (float)Math.Ceiling(mg.MeasureString(mainText, mainFont, new SizeF(mainW, 100000f), format).Height) : 0f;
                 float bgH = hasBg ? (float)Math.Ceiling(mg.MeasureString(bgText, bgFont, new SizeF(bgW, 100000f), format).Height) : 0f;
                 float bgGap = hasMain && hasBg ? textPx * 0.15f : 0f;
@@ -779,10 +836,10 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 int height = Math.Max(1, (int)Math.Ceiling(mainH + bgGap + bgH) + pad * 2);
                 float shadowPad = shadowRadius * 1.2f;
 
-                var result = new LineTexture { Width = width, Height = height };
+                var result = new LineTexture { Width = width, Height = height, Align = lineAlign };
                 // The narrower wrap box sits on the aligned side of the full-width column.
-                var mainRect = new RectangleF(pad + AlignOffset(maxWidth, mainW), pad, mainW, mainH + textPx);
-                var bgRect = new RectangleF(pad + AlignOffset(maxWidth, bgW), pad + mainH + bgGap, bgW, bgH + textPx);
+                var mainRect = new RectangleF(pad + AlignOffset(lineAlign, maxWidth, mainW), pad, mainW, mainH + textPx);
+                var bgRect = new RectangleF(pad + AlignOffset(lineAlign, maxWidth, bgW), pad + mainH + bgGap, bgW, bgH + textPx);
 
                 using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
                 {
@@ -812,10 +869,10 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             }
         }
 
-        private float AlignOffset(int columnWidth, float boxWidth)
+        private static float AlignOffset(string align, int columnWidth, float boxWidth)
         {
             float spare = Math.Max(0f, columnWidth - boxWidth);
-            switch (_style.Alignment)
+            switch (align)
             {
                 case "left": return 0f;
                 case "right": return spare;

@@ -300,12 +300,31 @@ namespace DiffuseWindows
                         BackgroundEndTimestamp = bgEnd,
                         BackgroundWords = bgWords
                     };
+                    if (bgText.Length == 0)
+                    {
+                        // Sources without isBackground flags (Deezer, QQ) inline backing vocals as a
+                        // trailing "(…)": show them as the smaller background row instead.
+                        LyricsLine split = LyricsParser.SplitTrailingBackground(text, words);
+                        if (split != null)
+                        {
+                            split.Timestamp = line.Timestamp;
+                            split.EndTimestamp = Math.Max(line.EndTimestamp, split.EndTimestamp);
+                            line = split;
+                        }
+                    }
                 }
                 line.Agent = singer;
                 lines.Add(line);
             }
 
-            lines = CleanLyrics(DropLeadingCreditAgents(lines, ReadLyricsPlusAgents(root)), title);
+            Dictionary<string, AgentInfo> agents = ReadLyricsPlusAgents(root);
+            lines = CleanLyrics(DropLeadingCreditAgents(lines, agents), title);
+            foreach (LyricsLine l in lines)
+            {
+                // Group agents ("All", Apple's v1000) sing with everyone: no side of their own.
+                AgentInfo info;
+                if (l.Agent != null && agents.TryGetValue(l.Agent, out info) && info.IsGroup) l.Agent = null;
+            }
             if (lines.Count == 0) return null;
             bool synced = !plain && anyTimed;
             if (!synced)
@@ -323,10 +342,16 @@ namespace DiffuseWindows
             return new LyricsLookupResult { Lines = lines, IsSynced = synced, HasWordTiming = synced && HasWordTiming(lines) };
         }
 
-        /// <summary>Maps agent alias ("v1") to its display name from <c>metadata.agents</c>.</summary>
-        private static Dictionary<string, string> ReadLyricsPlusAgents(JsonElement root)
+        private sealed class AgentInfo
         {
-            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public string Name = "";
+            public bool IsGroup;
+        }
+
+        /// <summary>Maps agent alias ("v1") to its name and type from <c>metadata.agents</c>.</summary>
+        private static Dictionary<string, AgentInfo> ReadLyricsPlusAgents(JsonElement root)
+        {
+            var map = new Dictionary<string, AgentInfo>(StringComparer.OrdinalIgnoreCase);
             JsonElement metadata, agents;
             if (!TryGetObject(root, "metadata", out metadata) || !TryGetObject(metadata, "agents", out agents)) return map;
             foreach (JsonProperty p in agents.EnumerateObject())
@@ -334,29 +359,43 @@ namespace DiffuseWindows
                 if (p.Value.ValueKind != JsonValueKind.Object) continue;
                 string alias = GetString(p.Value, "alias");
                 if (alias.Length == 0) alias = p.Name;
-                map[alias] = GetString(p.Value, "name");
+                map[alias] = new AgentInfo
+                {
+                    Name = GetString(p.Value, "name"),
+                    IsGroup = string.Equals(GetString(p.Value, "type"), "group", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(alias, "v1000", StringComparison.OrdinalIgnoreCase)
+                };
             }
             return map;
         }
 
         /// <summary>
         /// Drops the leading lines that each introduce a new agent whose name is a credit role
-        /// (see <see cref="CreditRole"/>). Stops at the first line that is real lyrics.
+        /// (see <see cref="CreditRole"/>). Stops at the first line that is real lyrics; a title
+        /// header without an agent before or between the credits is left for CleanLyrics.
         /// </summary>
-        private static List<LyricsLine> DropLeadingCreditAgents(List<LyricsLine> lines, Dictionary<string, string> agents)
+        private static List<LyricsLine> DropLeadingCreditAgents(List<LyricsLine> lines, Dictionary<string, AgentInfo> agents)
         {
             if (agents.Count == 0) return lines;
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            int skip = 0;
-            while (skip < lines.Count)
+            var drop = new HashSet<int>();
+            for (int i = 0; i < lines.Count; i++)
             {
-                string agent = lines[skip].Agent;
-                string name;
-                if (agent == null || seen.Contains(agent) || !agents.TryGetValue(agent, out name) || !CreditRole.IsMatch(name)) break;
+                string agent = lines[i].Agent;
+                if (agent == null)
+                {
+                    if (i < 3) continue;
+                    break;
+                }
+                AgentInfo info;
+                if (seen.Contains(agent) || !agents.TryGetValue(agent, out info) || !CreditRole.IsMatch(info.Name)) break;
                 seen.Add(agent);
-                skip++;
+                drop.Add(i);
             }
-            return skip == 0 ? lines : lines.GetRange(skip, lines.Count - skip);
+            if (drop.Count == 0) return lines;
+            var kept = new List<LyricsLine>(lines.Count - drop.Count);
+            for (int i = 0; i < lines.Count; i++) if (!drop.Contains(i)) kept.Add(lines[i]);
+            return kept;
         }
 
         /// <summary>
@@ -691,8 +730,9 @@ namespace DiffuseWindows
         // region Cleanup helpers
 
         /// <summary>
-        /// Drops credit lines ("作词 : …", "Composed by：…") and a leading "Title - Artist"
-        /// header line that NetEase and QQ Music prepend to their lyrics.
+        /// Drops credit lines ("作词 : …", "Composed by：…"), speaker labels ("Pepa/Félix/Dolores：")
+        /// and a leading "Title - Artist" or "Title (From …)" header line that NetEase and QQ Music
+        /// prepend to their lyrics.
         /// </summary>
         internal static List<LyricsLine> CleanLyrics(List<LyricsLine> lines, string title)
         {
@@ -703,14 +743,33 @@ namespace DiffuseWindows
             {
                 string text = (lines[i].Text ?? "").Trim();
                 if (CreditLine.IsMatch(text)) continue;
-                if (i == 0 && text.Contains(" - ") && normTitle.Length > 0 && NormalizeKey(text).StartsWith(normTitle, StringComparison.Ordinal))
-                {
-                    continue;
-                }
+                if (IsSpeakerLabel(text)) continue;
+                if (kept.Count == 0 && i < 3 && IsTitleHeader(text, title, normTitle)) continue;
                 kept.Add(lines[i]);
             }
             if (kept.Count == 1 && kept[0].Text.Contains("纯音乐")) return new List<LyricsLine>();
             return kept;
+        }
+
+        private static readonly Regex SpeakerLabel = new Regex(@"^[^:：]{1,40}[:：]$", RegexOptions.Compiled);
+
+        /// <summary>"Pepa:", "All:", "Pepa/Félix/Dolores：" — a singer name on a line of its own.</summary>
+        private static bool IsSpeakerLabel(string text)
+        {
+            if (!SpeakerLabel.IsMatch(text)) return false;
+            if (text.EndsWith("：", StringComparison.Ordinal) || text.IndexOf('/') >= 0) return true;
+            return text.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries).Length <= 2;
+        }
+
+        private static bool IsTitleHeader(string text, string title, string normTitle)
+        {
+            if (normTitle.Length == 0) return false;
+            if (text.Contains(" - ") && NormalizeKey(text).StartsWith(normTitle, StringComparison.Ordinal)) return true;
+            // "We Don't Talk About Bruno (From "Encanto"/Soundtrack Version)"
+            if (!text.StartsWith(title, StringComparison.OrdinalIgnoreCase)) return false;
+            string rest = text.Substring(title.Length).TrimStart();
+            return rest.StartsWith("(", StringComparison.Ordinal) || rest.StartsWith("（", StringComparison.Ordinal) ||
+                   rest.StartsWith("-", StringComparison.Ordinal);
         }
 
         /// <summary>

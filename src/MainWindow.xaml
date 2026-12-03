@@ -390,6 +390,17 @@
                                 </StackPanel>
                             </Grid>
 
+                            <StackPanel Spacing="2">
+                                <Grid>
+                                    <StackPanel>
+                                        <TextBlock Text="Sync offset" FontSize="12.5" />
+                                        <TextBlock Text="Move right if lyrics run late, left if they run early" FontSize="11.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="LyricsOffsetValueText" Text="0.00 s" FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Top" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </Grid>
+                                <Slider x:Name="LyricsOffsetSlider" Minimum="-3000" Maximum="3000" StepFrequency="50" SnapsTo="StepValues" />
+                            </StackPanel>
+
                             <Grid>
                                 <TextBlock Text="Word-by-word highlight" VerticalAlignment="Center" />
                                 <ToggleSwitch x:Name="LyricsWordSweepToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" />
