@@ -70,8 +70,9 @@ namespace DiffuseWindows
 
     /// <summary>
     /// Draws synced lyrics on top of the wallpaper. Each line is laid out once with GDI+ into a
-    /// premultiplied white texture (text + soft shadow); per frame the textures are only tinted,
-    /// faded, scrolled and clipped for the word-by-word sweep. Port of the Android overlay.
+    /// premultiplied white texture (text + soft shadow). Per frame each line follows its own spring
+    /// (staggered so a line change ripples down the list), inactive lines shrink, dim and blur with
+    /// distance, and the shader lights the active line word by word with a soft, slightly lifted edge.
     ///
     /// All methods must be called on the renderer's thread.
     /// </summary>
@@ -79,8 +80,20 @@ namespace DiffuseWindows
     {
         private const long LookaheadMs = 150;
 
+        private const int MaxSweepRows = 8;
+
+        // Line motion: each line follows its own spring; lines below the active one start later,
+        // so a line change ripples down the list instead of scrolling as one block.
+        private const float MoveStiffness = 150f;
+        private const float MoveDamping = 21f;     // slightly under-damped: a small settle
+        private const float ScaleStiffness = 200f;
+        private const float ScaleDamping = 25f;
+        private const float StaggerSeconds = 0.05f;
+        private const float InactiveScale = 0.94f;
+        private const float SungDimAlpha = 0.5f;   // unsung part of the active line
+
         [StructLayout(LayoutKind.Sequential)]
-        private struct SpriteParams
+        private unsafe struct SpriteParams
         {
             public Vector4 Dst;     // x, y, w, h in pixels (y-down)
             public Vector4 Uv;      // u0, v0, u1, v1
@@ -88,7 +101,19 @@ namespace DiffuseWindows
             public float ScreenW;
             public float ScreenH;
             public float RgbScale;
-            public float Pad;
+            public float Blur;      // blur radius in texels
+            public Vector4 Tex;     // texture w, h, unsung alpha factor, lift in texels
+            public Vector4 Sweep;   // feather in texels, row count, sweep enabled, unused
+            public fixed float Rows[MaxSweepRows * 4]; // per row: top, bottom, sweep x, unused
+        }
+
+        private sealed class LineAnim
+        {
+            public float Y, VelocityY, SpringTargetY, PendingY;
+            public float Delay;
+            public float Scale = InactiveScale, VelocityScale;
+            public float Blur;
+            public float Alpha;
         }
 
         private const string SpriteVsHlsl = @"
@@ -98,7 +123,10 @@ cbuffer SpriteParams : register(b0) {
     float4 u_tint;
     float2 u_screen;
     float  u_rgbScale;
-    float  _pad;
+    float  u_blur;
+    float4 u_tex;
+    float4 u_sweep;
+    float4 u_rows[8];
 };
 struct VSOut {
     float4 pos : SV_Position;
@@ -113,6 +141,8 @@ VSOut main(uint id : SV_VertexID) {
     return o;
 }";
 
+        // Per pixel: find the text row, compute how far the word sweep has lit it (soft leading
+        // edge), lift lit glyphs slightly, and blur lines away from the active one.
         private const string SpritePsHlsl = @"
 cbuffer SpriteParams : register(b0) {
     float4 u_dst;
@@ -120,12 +150,51 @@ cbuffer SpriteParams : register(b0) {
     float4 u_tint;
     float2 u_screen;
     float  u_rgbScale;
-    float  _pad;
+    float  u_blur;
+    float4 u_tex;
+    float4 u_sweep;
+    float4 u_rows[8];
 };
 Texture2D tex0 : register(t0);
 SamplerState samp0 : register(s0);
+
+float4 SampleBlurred(float2 uv) {
+    float4 centre = tex0.SampleLevel(samp0, uv, 0);
+    if (u_blur < 0.35) return centre;
+    float2 texel = 1.0 / u_tex.xy;
+    float4 acc = centre;
+    float wsum = 1.0;
+    [unroll] for (int i = 0; i < 16; i++) {
+        float r = sqrt((i + 0.5) / 16.0) * u_blur;
+        float ang = i * 2.39996323;
+        float w = exp(-2.0 * r * r / (u_blur * u_blur));
+        acc += tex0.SampleLevel(samp0, uv + float2(cos(ang), sin(ang)) * r * texel, 0) * w;
+        wsum += w;
+    }
+    return acc / wsum;
+}
+
 float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    float4 c = tex0.Sample(samp0, uv) * u_tint;
+    float lit = 1.0;
+    if (u_sweep.z > 0.5) {
+        float2 tp = uv * u_tex.xy;
+        int rowCount = (int)u_sweep.y;
+        int best = -1;
+        float bestD = 1e9;
+        [loop] for (int i = 0; i < 8; i++) {
+            if (i >= rowCount) break;
+            float4 r = u_rows[i];
+            float d = tp.y < r.x ? r.x - tp.y : (tp.y > r.y ? tp.y - r.y : 0.0);
+            if (d < bestD) { bestD = d; best = i; }
+        }
+        if (best >= 0) {
+            float sx = u_rows[best].z;
+            float f = u_sweep.x;
+            lit = 1.0 - smoothstep(sx - f * 0.35, sx + f * 0.65, tp.x);
+        }
+    }
+    float2 suv = uv + float2(0.0, u_tex.w * lit / u_tex.y);
+    float4 c = SampleBlurred(suv) * u_tint * lerp(u_tex.z, 1.0, lit);
     c.rgb *= u_rgbScale;
     return c;
 }";
@@ -170,10 +239,9 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         private MediaTimelineSnapshot _timeline = new MediaTimelineSnapshot();
 
         private readonly Dictionary<int, LineTexture> _textures = new Dictionary<int, LineTexture>();
-        private readonly Dictionary<int, float> _lineAlpha = new Dictionary<int, float>();
+        private readonly Dictionary<int, LineAnim> _anim = new Dictionary<int, LineAnim>();
         private string _layoutKey = "";
         private int _anchorIndex = -1;
-        private float _scrollOffset;
         private float _visibility;
 
         public WallpaperLyricsOverlay(ID3D11Device device, ID3D11DeviceContext context)
@@ -206,9 +274,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         {
             _lines = lines ?? new List<LyricsLine>();
             ClearTextures();
-            _lineAlpha.Clear();
+            _anim.Clear();
             _anchorIndex = -1;
-            _scrollOffset = 0f;
         }
 
         public void SetStyle(WallpaperLyricsStyle style)
@@ -244,9 +311,11 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             if (key != _layoutKey)
             {
                 ClearTextures();
+                _anim.Clear(); // snap to the new layout
                 _layoutKey = key;
             }
 
+            float dt = Math.Max(0f, Math.Min(0.1f, delta));
             long position = CurrentPositionMs();
             int active = -1;
             for (int i = _lines.Count - 1; i >= 0; i--)
@@ -254,35 +323,39 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 if (_lines[i].Timestamp <= position) { active = i; break; }
             }
             int anchor = Math.Max(0, active);
-            float gap = textPx * 0.35f;
+            float gap = textPx * 0.45f;
 
+            bool anchorChanged = false;
+            float enterShift = 0f;
+            int direction = 0;
             if (anchor != _anchorIndex)
             {
                 int previous = _anchorIndex;
                 _anchorIndex = anchor;
-                if (previous >= 0 && Math.Abs(previous - anchor) <= 2)
+                if (previous >= 0 && Math.Abs(previous - anchor) <= 3 && _anim.Count > 0)
                 {
-                    _scrollOffset += DistanceBetween(previous, anchor, textPx, maxWidth, gap);
+                    anchorChanged = true;
+                    direction = anchor > previous ? 1 : -1;
+                    // Lines entering the window start where the old layout would have put them.
+                    enterShift = DistanceBetween(previous, anchor, textPx, maxWidth, gap);
                 }
                 else
                 {
-                    _scrollOffset = 0f;
+                    _anim.Clear(); // first show or a seek: no animation
                 }
             }
-            _scrollOffset += (0f - _scrollOffset) * (1f - (float)Math.Pow(1.0 - 0.14, delta * 60.0));
-            if (Math.Abs(_scrollOffset) < 0.5f) _scrollOffset = 0f;
 
             bool highlightActive = active >= 0 && !IsInGap(active, position);
             int context = Math.Max(0, Math.Min(3, _style.ContextLines));
             int first = Math.Max(0, anchor - context - 1);
             int last = Math.Min(_lines.Count - 1, anchor + context + 1);
 
-            // Lay out the visible window around the anchor line (y-down screen coordinates).
+            // Target layout around the anchor line (y-down screen coordinates, unscaled heights).
             var tops = new Dictionary<int, float>();
             LineTexture anchorTex = ObtainTexture(anchor, textPx, maxWidth);
             if (anchorTex == null) return;
             float vpos = Math.Max(0.05f, Math.Min(0.95f, _style.VerticalPosition));
-            float anchorTop = screenHeight * vpos - anchorTex.Height / 2f + _scrollOffset;
+            float anchorTop = screenHeight * vpos - anchorTex.Height / 2f;
             tops[anchor] = anchorTop;
             float cursor = anchorTop;
             for (int i = anchor - 1; i >= first; i--)
@@ -313,6 +386,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 rgbScale = hdrPaperWhite;
             }
             float globalAlpha = Math.Max(0f, Math.Min(1f, _style.Opacity)) * _visibility;
+            float fade = 1f - (float)Math.Pow(1.0 - 0.15, dt * 60.0);
 
             BeginDraw(rtv, screenWidth, screenHeight);
             try
@@ -320,53 +394,64 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 foreach (KeyValuePair<int, float> entry in tops)
                 {
                     int index = entry.Key;
-                    float top = entry.Value;
+                    float targetY = entry.Value;
                     LineTexture tex;
                     if (!_textures.TryGetValue(index, out tex)) continue;
                     int distance = Math.Abs(index - anchor);
-                    float target;
-                    if (distance == 0 && highlightActive) target = 1f;
-                    else if (distance == 0) target = 0.45f;
-                    else if (distance <= context) target = 0.38f - 0.1f * (distance - 1);
-                    else target = 0f;
-                    float current;
-                    _lineAlpha.TryGetValue(index, out current);
-                    float alpha = current + (target - current) * frameAlpha;
-                    _lineAlpha[index] = alpha;
-                    if (alpha < 0.01f) continue;
+                    bool isActive = distance == 0 && highlightActive;
+
+                    // Delay grows with distance in the direction of travel, so the list ripples.
+                    float stagger = direction > 0 ? Math.Max(0, index - anchor) * StaggerSeconds
+                        : direction < 0 ? Math.Max(0, anchor - index) * StaggerSeconds
+                        : 0f;
+
+                    LineAnim a;
+                    if (!_anim.TryGetValue(index, out a))
+                    {
+                        float startY = targetY + (anchorChanged ? enterShift : 0f);
+                        a = new LineAnim { Y = startY, SpringTargetY = startY, PendingY = targetY, Delay = anchorChanged ? stagger : 0f };
+                        if (isActive) a.Scale = 1f;
+                        _anim[index] = a;
+                    }
+                    else if (Math.Abs(a.PendingY - targetY) > 0.5f)
+                    {
+                        a.PendingY = targetY;
+                        a.Delay = anchorChanged ? stagger : 0f;
+                    }
+
+                    if (a.Delay > 0f) a.Delay -= dt;
+                    if (a.Delay <= 0f) a.SpringTargetY = a.PendingY;
+                    StepSpring(ref a.Y, ref a.VelocityY, a.SpringTargetY, MoveStiffness, MoveDamping, dt);
+                    StepSpring(ref a.Scale, ref a.VelocityScale, isActive ? 1f : InactiveScale, ScaleStiffness, ScaleDamping, dt);
+
+                    float targetAlpha;
+                    if (isActive) targetAlpha = 1f;
+                    else if (distance == 0) targetAlpha = 0.42f;
+                    else if (distance <= context) targetAlpha = Math.Max(0.12f, 0.34f - 0.07f * (distance - 1));
+                    else targetAlpha = 0f;
+                    float targetBlur = isActive || distance == 0 ? 0f : Math.Min(textPx * 0.12f, textPx * 0.035f * distance);
+                    a.Alpha += (targetAlpha - a.Alpha) * fade;
+                    a.Blur += (targetBlur - a.Blur) * fade;
+                    if (a.Alpha < 0.01f) continue;
 
                     float x = LineX(screenWidth, margin, maxWidth, tex);
-                    bool sweeping = index == active && highlightActive && _style.WordSweep && HasSegments(tex);
+                    float s = a.Scale;
+                    int pad = (tex.Width - maxWidth) / 2;
+                    float originX = _style.Alignment == "left" ? x + pad
+                        : _style.Alignment == "right" ? x + tex.Width - pad
+                        : x + tex.Width / 2f;
+                    float originY = a.Y + tex.Height / 2f;
+                    var dst = new Vector4(
+                        originX + (x - originX) * s,
+                        originY + (a.Y - originY) * s,
+                        tex.Width * s,
+                        tex.Height * s);
 
-                    if (sweeping)
-                    {
-                        float lineAlphaScaled = alpha * globalAlpha;
-                        float dimAlpha = 0.42f * lineAlphaScaled;
-                        DrawRegion(tex, x, top, 0f, 0f, tex.Width, tex.Height, r, g, b, dimAlpha, rgbScale, screenWidth, screenHeight);
-                        float brightExtra = Math.Max(0f, lineAlphaScaled - dimAlpha);
-                        for (int ri = 0; ri < tex.Rows.Count; ri++)
-                        {
-                            Row row = tex.Rows[ri];
-                            float sweepX = SweepPosition(row, position);
-                            if (sweepX <= row.Left) continue;
-                            DrawRegion(tex, x, top, row.Left, row.Top, sweepX, row.Bottom, r, g, b, brightExtra, rgbScale, screenWidth, screenHeight);
-                            // Soft leading edge.
-                            float feather = textPx * 0.5f;
-                            const int steps = 4;
-                            for (int s = 0; s < steps; s++)
-                            {
-                                float fx1 = sweepX + feather * s / steps;
-                                float fx2 = Math.Min(sweepX + feather * (s + 1) / steps, row.Right);
-                                if (fx2 <= fx1) break;
-                                float fa = brightExtra * (1f - (s + 1f) / (steps + 1f));
-                                DrawRegion(tex, x, top, fx1, row.Top, fx2, row.Bottom, r, g, b, fa, rgbScale, screenWidth, screenHeight);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        DrawRegion(tex, x, top, 0f, 0f, tex.Width, tex.Height, r, g, b, alpha * globalAlpha, rgbScale, screenWidth, screenHeight);
-                    }
+                    bool sweeping = index == active && isActive && _style.WordSweep && HasSegments(tex);
+                    float lineAlpha = a.Alpha * globalAlpha;
+                    DrawLine(tex, dst, r, g, b, lineAlpha, rgbScale, a.Blur / Math.Max(0.1f, s),
+                        sweeping ? SungDimAlpha : 1f, textPx * 0.05f, sweeping, position, textPx * 0.6f,
+                        screenWidth, screenHeight);
                 }
             }
             finally
@@ -375,6 +460,25 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             }
 
             EvictTextures(anchor - context - 3, anchor + context + 3);
+        }
+
+        /// <summary>Damped spring step (semi-implicit Euler, sub-stepped for stability).</summary>
+        private static void StepSpring(ref float x, ref float v, float target, float stiffness, float damping, float dt)
+        {
+            if (dt <= 0f) return;
+            int steps = Math.Max(1, (int)Math.Ceiling(dt * 240f));
+            float h = dt / steps;
+            for (int i = 0; i < steps; i++)
+            {
+                float accel = -stiffness * (x - target) - damping * v;
+                v += accel * h;
+                x += v * h;
+            }
+            if (Math.Abs(x - target) < 0.001f && Math.Abs(v) < 0.001f)
+            {
+                x = target;
+                v = 0f;
+            }
         }
 
         private float LineX(int screenWidth, float margin, int maxWidth, LineTexture tex)
@@ -431,8 +535,14 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             return to > from ? distance : -distance;
         }
 
+        private const float SweepNone = -1e6f;
+        private const float SweepAll = 1e6f;
+
+        /// <summary>Sweep edge x in texture pixels; rows without timed words count as fully sung.</summary>
         private static float SweepPosition(Row row, long position)
         {
+            if (row.Segments.Count == 0) return SweepAll;
+            if (position < row.Segments[0].StartMs) return SweepNone;
             float x = row.Left;
             for (int i = 0; i < row.Segments.Count; i++)
             {
@@ -452,7 +562,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                     break;
                 }
             }
-            if (row.Segments.Count > 0 && position >= row.Segments[row.Segments.Count - 1].EndMs) return row.Right;
+            if (position >= row.Segments[row.Segments.Count - 1].EndMs) return SweepAll;
             return x;
         }
 
@@ -478,24 +588,42 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             _context.OMSetBlendState(null);
         }
 
-        private void DrawRegion(
-            LineTexture tex, float x, float y,
-            float left, float top, float right, float bottom,
+        /// <summary>
+        /// Draws a whole line texture into <paramref name="dst"/>. When <paramref name="sweeping"/>,
+        /// the shader lights each row up to its sweep edge and dims the rest to <paramref name="unsungAlpha"/>.
+        /// </summary>
+        private unsafe void DrawLine(
+            LineTexture tex, Vector4 dst,
             float r, float g, float b, float alpha, float rgbScale,
+            float blurTexels, float unsungAlpha, float liftTexels,
+            bool sweeping, long position, float featherTexels,
             int screenWidth, int screenHeight)
         {
-            if (alpha <= 0f || right <= left || bottom <= top) return;
-            float w = tex.Width;
-            float h = tex.Height;
+            if (alpha <= 0f || dst.Z <= 0f || dst.W <= 0f) return;
             var p = new SpriteParams
             {
-                Dst = new Vector4(x + left, y + top, right - left, bottom - top),
-                Uv = new Vector4(left / w, top / h, right / w, bottom / h),
+                Dst = dst,
+                Uv = new Vector4(0f, 0f, 1f, 1f),
                 Tint = new Vector4(r * alpha, g * alpha, b * alpha, alpha),
                 ScreenW = screenWidth,
                 ScreenH = screenHeight,
-                RgbScale = rgbScale
+                RgbScale = rgbScale,
+                Blur = blurTexels,
+                Tex = new Vector4(tex.Width, tex.Height, unsungAlpha, sweeping ? liftTexels : 0f),
+                Sweep = new Vector4(featherTexels, 0f, sweeping ? 1f : 0f, 0f)
             };
+            if (sweeping)
+            {
+                int count = Math.Min(MaxSweepRows, tex.Rows.Count);
+                for (int i = 0; i < count; i++)
+                {
+                    Row row = tex.Rows[i];
+                    p.Rows[i * 4] = row.Top;
+                    p.Rows[i * 4 + 1] = row.Bottom;
+                    p.Rows[i * 4 + 2] = SweepPosition(row, position);
+                }
+                p.Sweep.Y = count;
+            }
             _context.UpdateSubresource(p, _cb);
             _context.PSSetShaderResource(0, tex.Srv);
             _context.Draw(4, 0);
@@ -856,7 +984,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             {
                 _textures[remove[i]].Dispose();
                 _textures.Remove(remove[i]);
-                _lineAlpha.Remove(remove[i]);
+                _anim.Remove(remove[i]);
             }
         }
 
