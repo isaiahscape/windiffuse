@@ -94,7 +94,12 @@ float3 SrgbToLinear(float3 c) {
     float3 high = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
     return lerp(high, low, step(c, 0.04045));
 }
-float4 ApplyFinalOutput(float4 c) {
+float DitherHash(float2 p) {
+    float3 p3 = frac(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return frac((p3.x + p3.y) * p3.z);
+}
+float4 ApplyFinalOutput(float4 c, float2 pixel) {
     if (u_isFinalPass == 0) {
         return c;
     }
@@ -107,6 +112,12 @@ float4 ApplyFinalOutput(float4 c) {
         float paperWhite = 1.65 * u_hdrIntensity;
         float highlightBoost = 1.0 + max(0.0, u_hdrIntensity - 1.0) * 0.45 * pow(saturate(linLuma), 1.35);
         rgb = lin * paperWhite * highlightBoost;
+    } else {
+        // The SDR back buffer is 8-bit, so the smooth gradients quantize into visible steps
+        // whose edges crawl as the colors move. Triangular dither of +-1 LSB per pixel breaks
+        // those steps up; it is fixed in screen space so it does not shimmer frame to frame.
+        float n = DitherHash(floor(pixel)) + DitherHash(floor(pixel) + 71.37) - 1.0;
+        rgb = saturate(rgb + n / 255.0);
     }
     return float4(rgb, 1.0);
 }";
@@ -119,7 +130,7 @@ float4 main(PSIn input) : SV_Target {
     if (u_isFinalPass != 0) {
         c.rgb *= (1.0 + u_brightnessOffset);
     }
-    return ApplyFinalOutput(c);
+    return ApplyFinalOutput(c, input.pos.xy);
 }";
 
         private const string KawaseBlurPsHlsl = ParamsHeaderHlsl + @"
@@ -135,7 +146,7 @@ float4 main(PSIn input) : SV_Target {
     color += tex0.Sample(samp0, input.uv - step2) * 0.25;
     color.rgb *= (1.0 + u_brightnessOffset);
     color.a = 1.0;
-    return ApplyFinalOutput(color);
+    return ApplyFinalOutput(color, input.pos.xy);
 }";
 
         private const string FadePsHlsl = ParamsHeaderHlsl + @"
@@ -145,9 +156,7 @@ SamplerState samp0 : register(s0);
 float4 main(PSIn input) : SV_Target {
     float4 color = tex0.Sample(samp0, input.uv);
     float4 colorTarget = texTarget.Sample(samp0, input.uv);
-    float diff = length(color.rgb - colorTarget.rgb);
-    float blend = max(u_lerp, min(0.01 / max(diff, 0.0001), 1.0));
-    return float4(lerp(color.rgb, colorTarget.rgb, blend), 1.0);
+    return float4(lerp(color.rgb, colorTarget.rgb, u_lerp), 1.0);
 }";
 
         private const string NoisePsHlsl = ParamsHeaderHlsl + @"
@@ -251,7 +260,7 @@ float4 main(PSIn input) : SV_Target {
     color = lerp(color, float4(1.0, 1.0, 1.0, leftGradientStrength), leftGradientStrength * u_light_strength);
 
     color.rgb *= (1.0 + u_brightnessOffset);
-    return ApplyFinalOutput(float4(color.rgb, 1.0));
+    return ApplyFinalOutput(float4(color.rgb, 1.0), input.pos.xy);
 }";
 
         private ID3D11Device _device;
@@ -312,6 +321,11 @@ float4 main(PSIn input) : SV_Target {
 
         private double _scaledTime;
         private bool _hasInitialTexture;
+
+        // Album color crossfade: fboC holds the colors shown when the new album arrived, fboB the
+        // new target, and fboA = lerp(fboC, fboB, ease(progress)) is what the warp pass samples.
+        private const float AlbumFadeSeconds = 1.4f;
+        private float _albumFadeProgress = 1.0f;
 
         private WallpaperLyricsOverlay _lyricsOverlay;
 
@@ -511,6 +525,14 @@ float4 main(PSIn input) : SV_Target {
                 {
                     _hasInitialTexture = true;
                     DrawPass(_fboA.Rtv, AlbumFboSize, AlbumFboSize, _colorPs, tempA.Srv, null, null, _samplerClamp, _samplerWrap, new ShaderParams());
+                    _albumFadeProgress = 1.0f;
+                }
+                else
+                {
+                    // Start from whatever is on screen right now (possibly mid-fade) so an album
+                    // change during a running fade continues from the current colors.
+                    DrawPass(_fboC.Rtv, AlbumFboSize, AlbumFboSize, _colorPs, _fboA.Srv, null, null, _samplerClamp, _samplerWrap, new ShaderParams());
+                    _albumFadeProgress = 0.0f;
                 }
             }
             finally
@@ -555,11 +577,17 @@ float4 main(PSIn input) : SV_Target {
             _currentBeat = Lerp(_currentBeat, targetPulseBeat, beatAlpha);
             _currentBeatGlow = Lerp(_currentBeatGlow, targetBeatGlow, beatAlpha);
 
-            // Pass 1: Copy fboA -> fboC, then crossfade fboC -> fboA toward fboB
-            DrawPass(_fboC.Rtv, AlbumFboSize, AlbumFboSize, _colorPs, _fboA.Srv, null, null, _samplerClamp, _samplerWrap, new ShaderParams());
-
-            var fadeParams = new ShaderParams { LerpFactor = 0.0f };
-            DrawPass(_fboA.Rtv, AlbumFboSize, AlbumFboSize, _fadePs, _fboC.Srv, _fboB.Srv, null, _samplerClamp, _samplerWrap, fadeParams);
+            // Pass 1: Time-based eased crossfade fboC -> fboB into fboA. Every pixel moves on the
+            // same curve, so the whole image shifts color together instead of regions with small
+            // differences finishing early and leaving moving contours behind.
+            if (_albumFadeProgress < 1.0f)
+            {
+                _albumFadeProgress = Math.Min(1.0f, _albumFadeProgress + deltaSeconds / AlbumFadeSeconds);
+                float t = _albumFadeProgress;
+                float eased = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+                var fadeParams = new ShaderParams { LerpFactor = eased };
+                DrawPass(_fboA.Rtv, AlbumFboSize, AlbumFboSize, _fadePs, _fboC.Srv, _fboB.Srv, null, _samplerClamp, _samplerWrap, fadeParams);
+            }
 
             // Pass 2: Domain-warp fboA -> native screenFbo
             var noiseParams = new ShaderParams
