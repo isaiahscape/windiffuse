@@ -31,6 +31,7 @@ namespace DiffuseWindows
     /// </summary>
     internal sealed class OnlineBpmService : IDisposable
     {
+        private static readonly Regex MiddotNoise = new Regex(@"\s*[·•]\s+.*$", RegexOptions.Compiled);
         private static readonly Regex ParenNoise = new Regex(@"\s*[\(\[].*?[\)\]]", RegexOptions.Compiled);
         private static readonly Regex FeatNoise = new Regex(@"\s+(feat\.?|ft\.?)\s+.*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         private static readonly Regex NonWord = new Regex(@"[^\p{L}\p{N}\s]+", RegexOptions.Compiled);
@@ -269,7 +270,8 @@ namespace DiffuseWindows
         private static string CleanTrackText(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) return "";
-            string s = ParenNoise.Replace(text, "");
+            string s = MiddotNoise.Replace(text, "");
+            s = ParenNoise.Replace(s, "");
             s = FeatNoise.Replace(s, "");
             return s.Trim();
         }

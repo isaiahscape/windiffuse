@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
@@ -29,6 +30,10 @@ namespace DiffuseWindows
         private float _pendingBpm;
         private float _pendingBpmConfidence;
         private bool _hasPendingBpm;
+        private List<LyricsLine> _pendingLyrics;
+        private bool _hasPendingLyrics;
+        private WallpaperLyricsStyle _pendingLyricsStyle;
+        private MediaTimelineSnapshot _pendingTimeline;
         private bool _pendingSettingsDirty = true;
         private volatile bool _globallyPaused;
         private readonly object _stateLock = new object();
@@ -233,6 +238,32 @@ namespace DiffuseWindows
             }
         }
 
+        /// <summary>Lines are shared read-only with the render thread; callers must not mutate them afterwards.</summary>
+        public void QueueLyrics(List<LyricsLine> lines)
+        {
+            lock (_stateLock)
+            {
+                _pendingLyrics = lines ?? new List<LyricsLine>();
+                _hasPendingLyrics = true;
+            }
+        }
+
+        public void QueueLyricsStyle(WallpaperLyricsStyle style)
+        {
+            lock (_stateLock)
+            {
+                _pendingLyricsStyle = style;
+            }
+        }
+
+        public void QueueLyricsTimeline(MediaTimelineSnapshot timeline)
+        {
+            lock (_stateLock)
+            {
+                _pendingTimeline = timeline;
+            }
+        }
+
         private void StartRenderThread()
         {
             if (_renderThread != null || _hwnd == IntPtr.Zero) return;
@@ -317,6 +348,9 @@ namespace DiffuseWindows
                     float bpmToApply = 0f;
                     float bpmConfidenceToApply = 0f;
                     bool applyBpm = false;
+                    List<LyricsLine> lyricsToApply = null;
+                    WallpaperLyricsStyle lyricsStyleToApply;
+                    MediaTimelineSnapshot timelineToApply;
                     bool playingNow;
                     AppSettings settingsSnapshot = null;
                     int targetFps;
@@ -345,6 +379,16 @@ namespace DiffuseWindows
                             applyBpm = true;
                             _hasPendingBpm = false;
                         }
+                        if (_hasPendingLyrics)
+                        {
+                            lyricsToApply = _pendingLyrics;
+                            _pendingLyrics = null;
+                            _hasPendingLyrics = false;
+                        }
+                        lyricsStyleToApply = _pendingLyricsStyle;
+                        _pendingLyricsStyle = null;
+                        timelineToApply = _pendingTimeline;
+                        _pendingTimeline = null;
                         if (_pendingSettingsDirty)
                         {
                             settingsSnapshot = _settings.Clone();
@@ -374,6 +418,18 @@ namespace DiffuseWindows
                     if (applyBpm)
                     {
                         renderer.SetBpm(bpmToApply, bpmConfidenceToApply);
+                    }
+                    if (lyricsStyleToApply != null)
+                    {
+                        renderer.SetLyricsStyle(lyricsStyleToApply);
+                    }
+                    if (lyricsToApply != null)
+                    {
+                        renderer.SetLyrics(lyricsToApply);
+                    }
+                    if (timelineToApply != null)
+                    {
+                        renderer.SetLyricsPlayback(timelineToApply);
                     }
                     if (bitmapToApply != null)
                     {

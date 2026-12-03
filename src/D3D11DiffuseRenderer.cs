@@ -305,12 +305,15 @@ float4 main(PSIn input) : SV_Target {
 
         private float _beatStrength = 1.0f;
         private float _currentBeat;
+        private float _currentBeatGlow;
         private float _bpm;
         private float _bpmConfidence;
         private float _beatPhase;
 
         private double _scaledTime;
         private bool _hasInitialTexture;
+
+        private WallpaperLyricsOverlay _lyricsOverlay;
 
         public void Initialize(IntPtr hwnd, int width, int height)
         {
@@ -355,6 +358,16 @@ float4 main(PSIn input) : SV_Target {
             _screenFbo = CreateRenderTarget(_width, _height);
 
             LoadRandTexture();
+
+            try
+            {
+                _lyricsOverlay = new WallpaperLyricsOverlay(_device, _context);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Lyrics overlay init failed", ex);
+                _lyricsOverlay = null;
+            }
         }
 
         public void Resize(int width, int height)
@@ -445,6 +458,21 @@ float4 main(PSIn input) : SV_Target {
             _beatPhase = 0.0f;
         }
 
+        public void SetLyrics(System.Collections.Generic.List<LyricsLine> lines)
+        {
+            if (_lyricsOverlay != null) _lyricsOverlay.SetLyrics(lines);
+        }
+
+        public void SetLyricsStyle(WallpaperLyricsStyle style)
+        {
+            if (_lyricsOverlay != null) _lyricsOverlay.SetStyle(style);
+        }
+
+        public void SetLyricsPlayback(MediaTimelineSnapshot timeline)
+        {
+            if (_lyricsOverlay != null) _lyricsOverlay.SetPlayback(timeline);
+        }
+
         public void SetAlbumBitmap(Bitmap sourceBitmap)
         {
             if (sourceBitmap == null) return;
@@ -497,25 +525,35 @@ float4 main(PSIn input) : SV_Target {
         public void Render(float deltaSeconds, bool useVsync)
         {
             float targetPulseBeat = 0.0f;
+            float targetBeatGlow = 0.0f;
             float speedBonus = 0.0f;
-            if (_bpm > 20.0f && _bpmConfidence >= 0.25f && _beatStrength > 0.001f)
+            if (_playing && _bpm > 20.0f && _bpmConfidence >= 0.25f && _beatStrength > 0.001f)
             {
                 _beatPhase = (_beatPhase + deltaSeconds * (_bpm / 60.0f)) % 1.0f;
-                const float attackFrac = 0.06f;
-                float envelope = _beatPhase < attackFrac
-                    ? (_beatPhase / attackFrac)
-                    : (float)Math.Exp(-(_beatPhase - attackFrac) * 5.2);
-                // Crisp square-rooted punch shape so every beat pops strongly and relaxes cleanly.
-                float pulse = (float)Math.Sqrt(Math.Max(0.0f, envelope));
-                targetPulseBeat = pulse * _beatStrength * 1.65f;
-                speedBonus = pulse * _beatStrength * 0.45f;
+                const float attackFrac = 0.18f;
+                float rawEnvelope;
+                if (_beatPhase < attackFrac)
+                {
+                    float u = _beatPhase / attackFrac;
+                    rawEnvelope = u * u * (3.0f - 2.0f * u);
+                }
+                else
+                {
+                    float u = (_beatPhase - attackFrac) / (1.0f - attackFrac);
+                    float c = 0.5f + 0.5f * (float)Math.Cos(Math.PI * u);
+                    rawEnvelope = (float)Math.Pow(c, 1.35);
+                }
+                targetPulseBeat = rawEnvelope * _beatStrength * 0.34f;
+                targetBeatGlow = rawEnvelope * _beatStrength * 0.14f;
+                speedBonus = rawEnvelope * _beatStrength * 0.65f;
             }
 
             _scaledTime = (_scaledTime + (double)(deltaSeconds * _currentSpeed)) % TimeWrap;
-            float speedAlpha = 1.0f - (float)Math.Pow(1.0 - 0.025, deltaSeconds * 60.0f);
-            float beatAlpha = Math.Min(1.0f, Math.Max(0.18f, 1.0f - (float)Math.Pow(1.0 - 0.38, deltaSeconds * 60.0f)));
+            float speedAlpha = 1.0f - (float)Math.Pow(1.0 - 0.06, deltaSeconds * 60.0f);
+            float beatAlpha = Math.Min(1.0f, Math.Max(0.14f, 1.0f - (float)Math.Pow(1.0 - 0.24, deltaSeconds * 60.0f)));
             _currentSpeed = Lerp(_currentSpeed, _targetSpeed + speedBonus, speedAlpha);
             _currentBeat = Lerp(_currentBeat, targetPulseBeat, beatAlpha);
+            _currentBeatGlow = Lerp(_currentBeatGlow, targetBeatGlow, beatAlpha);
 
             // Pass 1: Copy fboA -> fboC, then crossfade fboC -> fboA toward fboB
             DrawPass(_fboC.Rtv, AlbumFboSize, AlbumFboSize, _colorPs, _fboA.Srv, null, null, _samplerClamp, _samplerWrap, new ShaderParams());
@@ -538,13 +576,14 @@ float4 main(PSIn input) : SV_Target {
             // Pass 3: Upscale/post-process screenFbo -> DXGI SwapChain backbuffer
             float aspectRatio = (float)_width / (float)_height;
             int outputHdrFlag = _activeHdr ? 1 : 0;
+            float finalBrightness = _brightnessOffset + _currentBeatGlow;
             if (_postProcessingMode == "blur")
             {
                 var blurParams = new ShaderParams
                 {
                     ResX = Math.Max(1f, _width * 0.5f),
                     ResY = Math.Max(1f, _height * 0.5f),
-                    BrightnessOffset = _brightnessOffset,
+                    BrightnessOffset = finalBrightness,
                     Level = 1f,
                     Saturation = _saturation,
                     HdrIntensity = _hdrIntensity,
@@ -557,7 +596,7 @@ float4 main(PSIn input) : SV_Target {
             {
                 var glassParams = new ShaderParams
                 {
-                    BrightnessOffset = _brightnessOffset,
+                    BrightnessOffset = finalBrightness,
                     NumSegments = 16.0f * aspectRatio,
                     Saturation = _saturation,
                     HdrIntensity = _hdrIntensity,
@@ -570,13 +609,29 @@ float4 main(PSIn input) : SV_Target {
             {
                 var colorParams = new ShaderParams
                 {
-                    BrightnessOffset = _brightnessOffset,
+                    BrightnessOffset = finalBrightness,
                     Saturation = _saturation,
                     HdrIntensity = _hdrIntensity,
                     OutputHdr = outputHdrFlag,
                     IsFinalPass = 1
                 };
                 DrawPass(_backBufferRtv, _width, _height, _colorPs, _screenFbo.Srv, null, null, _samplerClamp, _samplerWrap, colorParams);
+            }
+
+            // Pass 4: Synced lyrics overlay
+            if (_lyricsOverlay != null)
+            {
+                try
+                {
+                    _lyricsOverlay.Render(_backBufferRtv, _width, _height, deltaSeconds, _activeHdr, 1.65f * _hdrIntensity);
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Error("Lyrics overlay render failed; disabling overlay", ex);
+                    try { _lyricsOverlay.Dispose(); } catch { }
+                    _lyricsOverlay = null;
+                    _context.OMSetBlendState(null);
+                }
             }
 
             _swapChain.Present(useVsync ? 1u : 0u, PresentFlags.None);
@@ -959,6 +1014,7 @@ float4 main(PSIn input) : SV_Target {
                 try { _context.ClearState(); _context.Flush(); } catch { }
             }
 
+            if (_lyricsOverlay != null) { _lyricsOverlay.Dispose(); _lyricsOverlay = null; }
             if (_fboA != null) { _fboA.Dispose(); _fboA = null; }
             if (_fboB != null) { _fboB.Dispose(); _fboB = null; }
             if (_fboC != null) { _fboC.Dispose(); _fboC = null; }

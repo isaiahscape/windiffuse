@@ -296,6 +296,158 @@
                     </StackPanel>
                 </Border>
 
+                <!-- Lyrics Card -->
+                <Border
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="12">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="Lyrics" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+
+                        <Grid>
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,56,0">
+                                <TextBlock Text="Wallpaper lyrics" />
+                                <TextBlock
+                                    x:Name="LyricsStatusText"
+                                    Text="Synced lyrics of the playing song on the wallpaper"
+                                    FontSize="11.5"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    TextTrimming="CharacterEllipsis"
+                                    MaxLines="1" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="WallpaperLyricsToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" />
+                        </Grid>
+
+                        <StackPanel x:Name="LyricsOptionsPanel" Spacing="10">
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="180" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel VerticalAlignment="Center">
+                                    <TextBlock Text="Lyrics source" />
+                                    <TextBlock Text="Other sources are tried as fallback" FontSize="11.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </StackPanel>
+                                <ComboBox x:Name="LyricsSourceCombo" Grid.Column="1" HorizontalAlignment="Stretch">
+                                    <ComboBoxItem Content="LyricsPlus" Tag="lyricsplus" />
+                                    <ComboBoxItem Content="LRCLIB" Tag="lrclib" />
+                                    <ComboBoxItem Content="NetEase Cloud Music" Tag="netease" />
+                                    <ComboBoxItem Content="QQ Music" Tag="qqmusic" />
+                                </ComboBox>
+                            </Grid>
+
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2">
+                                    <Grid>
+                                        <TextBlock Text="Size" FontSize="12.5" />
+                                        <TextBlock x:Name="LyricsSizeValueText" Text="24" FontSize="12" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                    <Slider x:Name="LyricsSizeSlider" Minimum="14" Maximum="40" StepFrequency="1" SnapsTo="StepValues" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Spacing="2">
+                                    <Grid>
+                                        <TextBlock Text="Opacity" FontSize="12.5" />
+                                        <TextBlock x:Name="LyricsOpacityValueText" Text="100%" FontSize="12" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                    <Slider x:Name="LyricsOpacitySlider" Minimum="0.20" Maximum="1.00" StepFrequency="0.05" SnapsTo="StepValues" />
+                                </StackPanel>
+                            </Grid>
+
+                            <StackPanel Spacing="2">
+                                <Grid>
+                                    <TextBlock Text="Vertical position" FontSize="12.5" />
+                                    <TextBlock x:Name="LyricsPositionValueText" Text="50%" FontSize="12" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </Grid>
+                                <Slider x:Name="LyricsPositionSlider" Minimum="0.10" Maximum="0.90" StepFrequency="0.05" SnapsTo="StepValues" />
+                            </StackPanel>
+
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="Visible lines" FontSize="12.5" />
+                                    <ComboBox x:Name="LyricsLinesCombo" HorizontalAlignment="Stretch">
+                                        <ComboBoxItem Content="1 line" Tag="0" />
+                                        <ComboBoxItem Content="3 lines" Tag="1" />
+                                        <ComboBoxItem Content="5 lines" Tag="2" />
+                                    </ComboBox>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Spacing="4">
+                                    <TextBlock Text="Alignment" FontSize="12.5" />
+                                    <ComboBox x:Name="LyricsAlignmentCombo" HorizontalAlignment="Stretch">
+                                        <ComboBoxItem Content="Left" Tag="left" />
+                                        <ComboBoxItem Content="Center" Tag="center" />
+                                        <ComboBoxItem Content="Right" Tag="right" />
+                                    </ComboBox>
+                                </StackPanel>
+                            </Grid>
+
+                            <StackPanel Spacing="2">
+                                <Grid>
+                                    <StackPanel>
+                                        <TextBlock Text="Sync offset" FontSize="12.5" />
+                                        <TextBlock Text="Move right if lyrics run late, left if they run early" FontSize="11.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="LyricsOffsetValueText" Text="0.00 s" FontSize="12" HorizontalAlignment="Right" VerticalAlignment="Top" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </Grid>
+                                <Slider x:Name="LyricsOffsetSlider" Minimum="-3000" Maximum="3000" StepFrequency="50" SnapsTo="StepValues" />
+                            </StackPanel>
+
+                            <Grid>
+                                <TextBlock Text="Word-by-word highlight" VerticalAlignment="Center" />
+                                <ToggleSwitch x:Name="LyricsWordSweepToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" />
+                            </Grid>
+
+                            <Grid>
+                                <TextBlock Text="Match album colors" VerticalAlignment="Center" />
+                                <ToggleSwitch x:Name="LyricsPaletteToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" />
+                            </Grid>
+
+                            <Grid>
+                                <TextBlock Text="Text shadow" VerticalAlignment="Center" />
+                                <ToggleSwitch x:Name="LyricsShadowToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" />
+                            </Grid>
+
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="Font weight" FontSize="12.5" />
+                                    <ComboBox x:Name="LyricsWeightCombo" HorizontalAlignment="Stretch">
+                                        <ComboBoxItem Content="Light" Tag="light" />
+                                        <ComboBoxItem Content="Regular" Tag="regular" />
+                                        <ComboBoxItem Content="Semibold" Tag="semibold" />
+                                        <ComboBoxItem Content="Bold" Tag="bold" />
+                                        <ComboBoxItem Content="Black" Tag="black" />
+                                    </ComboBox>
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Spacing="2">
+                                    <Grid>
+                                        <TextBlock Text="Glow" FontSize="12.5" />
+                                        <TextBlock x:Name="LyricsGlowValueText" Text="60%" FontSize="12" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Grid>
+                                    <Slider x:Name="LyricsGlowSlider" Minimum="0" Maximum="1" StepFrequency="0.05" SnapsTo="StepValues" />
+                                </StackPanel>
+                            </Grid>
+
+                            <Grid>
+                                <TextBlock Text="Hide when paused" VerticalAlignment="Center" />
+                                <ToggleSwitch x:Name="LyricsHidePausedToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" />
+                            </Grid>
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+
                 <!-- Performance & Desktop Card -->
                 <Border
                     Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"

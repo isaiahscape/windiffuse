@@ -41,6 +41,7 @@ namespace DiffuseWindows
         private bool _isPinned;
         private bool _isPickerOpen;
         private DateTime _lastShownUtc = DateTime.MinValue;
+        private string _lyricsStatus;
 
         private RectInt32 _targetFlyoutRect;
         private int _slideDir = 1;
@@ -87,6 +88,10 @@ namespace DiffuseWindows
             PaletteCombo.SelectionChanged += OnSettingControlChanged;
             HdrModeCombo.SelectionChanged += OnSettingControlChanged;
             BpmSourceCombo.SelectionChanged += OnSettingControlChanged;
+            LyricsSourceCombo.SelectionChanged += OnSettingControlChanged;
+            LyricsLinesCombo.SelectionChanged += OnSettingControlChanged;
+            LyricsAlignmentCombo.SelectionChanged += OnSettingControlChanged;
+            LyricsWeightCombo.SelectionChanged += OnSettingControlChanged;
 
             ScaleSlider.ValueChanged += OnSliderValueChanged;
             SpeedMinSlider.ValueChanged += OnSliderValueChanged;
@@ -96,6 +101,11 @@ namespace DiffuseWindows
             HdrIntensitySlider.ValueChanged += OnSliderValueChanged;
             OpacitySlider.ValueChanged += OnSliderValueChanged;
             BeatStrengthSlider.ValueChanged += OnSliderValueChanged;
+            LyricsSizeSlider.ValueChanged += OnSliderValueChanged;
+            LyricsPositionSlider.ValueChanged += OnSliderValueChanged;
+            LyricsOpacitySlider.ValueChanged += OnSliderValueChanged;
+            LyricsGlowSlider.ValueChanged += OnSliderValueChanged;
+            LyricsOffsetSlider.ValueChanged += OnSliderValueChanged;
 
             LiveBeatsToggle.Toggled += OnSettingControlChanged;
             PreservePauseToggle.Toggled += OnSettingControlChanged;
@@ -105,6 +115,11 @@ namespace DiffuseWindows
             SpanMonitorsToggle.Toggled += OnSettingControlChanged;
             AttachDesktopToggle.Toggled += OnSettingControlChanged;
             StartWithWindowsToggle.Toggled += OnStartWithWindowsToggled;
+            WallpaperLyricsToggle.Toggled += OnSettingControlChanged;
+            LyricsWordSweepToggle.Toggled += OnSettingControlChanged;
+            LyricsPaletteToggle.Toggled += OnSettingControlChanged;
+            LyricsShadowToggle.Toggled += OnSettingControlChanged;
+            LyricsHidePausedToggle.Toggled += OnSettingControlChanged;
 
             FpsNumberBox.ValueChanged += OnFpsValueChanged;
         }
@@ -451,6 +466,22 @@ namespace DiffuseWindows
                 SelectComboByTag(PaletteCombo, _settings.DefaultPaletteId, 0);
                 PreservePauseToggle.IsOn = _settings.PreserveAfterPause;
 
+                WallpaperLyricsToggle.IsOn = _settings.WallpaperLyricsEnabled;
+                SelectComboByTag(LyricsSourceCombo, _settings.LyricsProvider, 0);
+                LyricsSizeSlider.Value = _settings.WallpaperLyricsSize;
+                LyricsPositionSlider.Value = _settings.WallpaperLyricsPosition;
+                LyricsOpacitySlider.Value = _settings.WallpaperLyricsOpacity;
+                SelectComboByTag(LyricsLinesCombo, _settings.WallpaperLyricsContextLines.ToString(), 1);
+                SelectComboByTag(LyricsAlignmentCombo, _settings.WallpaperLyricsAlignment, 1);
+                LyricsWordSweepToggle.IsOn = _settings.WallpaperLyricsWordSweep;
+                LyricsPaletteToggle.IsOn = _settings.WallpaperLyricsMatchPalette;
+                LyricsShadowToggle.IsOn = _settings.WallpaperLyricsShadow;
+                SelectComboByTag(LyricsWeightCombo, _settings.WallpaperLyricsWeight, 3);
+                LyricsGlowSlider.Value = _settings.WallpaperLyricsGlow;
+                LyricsOffsetSlider.Value = _settings.WallpaperLyricsOffsetMs;
+                LyricsHidePausedToggle.IsOn = _settings.WallpaperLyricsHideWhenPaused;
+                ApplyLyricsPanelState();
+
                 FpsNumberBox.Value = _settings.TargetFps;
                 VSyncToggle.IsOn = _settings.UseVSync;
                 FpsNumberBox.IsEnabled = !_settings.UseVSync;
@@ -480,6 +511,33 @@ namespace DiffuseWindows
             OpacityValueText.Text = string.Format("{0}%", (int)Math.Round(OpacitySlider.Value * 100.0 / 255.0));
             HdrIntensityValueText.Text = string.Format("{0:0.00}x", HdrIntensitySlider.Value);
             BeatStrengthValueText.Text = string.Format("{0:0.00}", BeatStrengthSlider.Value);
+            LyricsSizeValueText.Text = string.Format("{0:0}", LyricsSizeSlider.Value);
+            LyricsPositionValueText.Text = string.Format("{0}%", (int)Math.Round(LyricsPositionSlider.Value * 100.0));
+            LyricsOpacityValueText.Text = string.Format("{0}%", (int)Math.Round(LyricsOpacitySlider.Value * 100.0));
+            LyricsOffsetValueText.Text = string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0}{1:0.00} s", LyricsOffsetSlider.Value > 0 ? "+" : "", LyricsOffsetSlider.Value / 1000.0);
+            LyricsGlowValueText.Text = LyricsGlowSlider.Value < 0.005 ? "Off" : string.Format("{0}%", (int)Math.Round(LyricsGlowSlider.Value * 100.0));
+        }
+
+        private void ApplyLyricsPanelState()
+        {
+            LyricsOptionsPanel.Visibility = _settings.WallpaperLyricsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            RenderLyricsStatus();
+        }
+
+        private void RenderLyricsStatus()
+        {
+            LyricsStatusText.Text = _settings.WallpaperLyricsEnabled && !string.IsNullOrEmpty(_lyricsStatus)
+                ? _lyricsStatus
+                : "Synced lyrics of the playing song on the wallpaper";
+        }
+
+        public void UpdateLyricsStatus(string status)
+        {
+            DispatcherQueue.TryEnqueue(delegate
+            {
+                _lyricsStatus = status;
+                RenderLyricsStatus();
+            });
         }
 
         private void EmitSettings()
@@ -517,6 +575,23 @@ namespace DiffuseWindows
             }
 
             _settings.PreserveAfterPause = PreservePauseToggle.IsOn;
+
+            _settings.WallpaperLyricsEnabled = WallpaperLyricsToggle.IsOn;
+            _settings.LyricsProvider = ComboTag(LyricsSourceCombo, "lyricsplus");
+            _settings.WallpaperLyricsSize = (float)LyricsSizeSlider.Value;
+            _settings.WallpaperLyricsPosition = (float)LyricsPositionSlider.Value;
+            _settings.WallpaperLyricsOpacity = (float)LyricsOpacitySlider.Value;
+            int contextLines;
+            _settings.WallpaperLyricsContextLines = int.TryParse(ComboTag(LyricsLinesCombo, "1"), out contextLines) ? contextLines : 1;
+            _settings.WallpaperLyricsAlignment = ComboTag(LyricsAlignmentCombo, "center");
+            _settings.WallpaperLyricsWordSweep = LyricsWordSweepToggle.IsOn;
+            _settings.WallpaperLyricsMatchPalette = LyricsPaletteToggle.IsOn;
+            _settings.WallpaperLyricsShadow = LyricsShadowToggle.IsOn;
+            _settings.WallpaperLyricsWeight = ComboTag(LyricsWeightCombo, "bold");
+            _settings.WallpaperLyricsGlow = (float)LyricsGlowSlider.Value;
+            _settings.WallpaperLyricsOffsetMs = (int)Math.Round(LyricsOffsetSlider.Value);
+            _settings.WallpaperLyricsHideWhenPaused = LyricsHidePausedToggle.IsOn;
+            ApplyLyricsPanelState();
             _settings.UseVSync = VSyncToggle.IsOn;
             FpsNumberBox.IsEnabled = !_settings.UseVSync;
 
@@ -714,6 +789,12 @@ namespace DiffuseWindows
                 }
                 catch { }
             }
+        }
+
+        private static string ComboTag(ComboBox combo, string fallback)
+        {
+            var item = combo.SelectedItem as ComboBoxItem;
+            return item != null && item.Tag != null ? item.Tag.ToString() : fallback;
         }
 
         private static void SelectComboByTag(ComboBox combo, string tag, int fallbackIndex)
