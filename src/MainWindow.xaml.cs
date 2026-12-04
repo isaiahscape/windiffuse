@@ -75,6 +75,7 @@ namespace DiffuseWindows
             InitializeComponent();
             ConfigureFlyoutWindow();
             PopulatePalettes();
+            PopulateLyricsFonts();
             LoadSettingsIntoUi();
             WireControlEvents();
 
@@ -92,6 +93,7 @@ namespace DiffuseWindows
             LyricsLinesCombo.SelectionChanged += OnSettingControlChanged;
             LyricsAlignmentCombo.SelectionChanged += OnSettingControlChanged;
             LyricsWeightCombo.SelectionChanged += OnSettingControlChanged;
+            LyricsFontCombo.SelectionChanged += OnSettingControlChanged;
 
             ScaleSlider.ValueChanged += OnSliderValueChanged;
             SpeedMinSlider.ValueChanged += OnSliderValueChanged;
@@ -438,6 +440,47 @@ namespace DiffuseWindows
             }
         }
 
+        /// <summary>
+        /// Lists the font families GDI+ can draw (the lyrics renderer uses GDI+), with the
+        /// built-in script-aware default first.
+        /// </summary>
+        private void PopulateLyricsFonts()
+        {
+            LyricsFontCombo.Items.Clear();
+            LyricsFontCombo.Items.Add(new ComboBoxItem { Content = "Default", Tag = "" });
+
+            var names = new List<string>();
+            try
+            {
+                using (var installed = new System.Drawing.Text.InstalledFontCollection())
+                {
+                    foreach (System.Drawing.FontFamily family in installed.Families)
+                    {
+                        string name = family.Name;
+                        family.Dispose();
+                        if (!string.IsNullOrWhiteSpace(name) && !names.Contains(name)) names.Add(name);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Listing installed fonts failed", ex);
+            }
+            names.Sort(StringComparer.CurrentCultureIgnoreCase);
+
+            // Keep a saved font that has since been uninstalled selectable, so opening the
+            // flyout does not silently reset the setting.
+            string saved = _settings.WallpaperLyricsFont ?? "";
+            if (saved.Length > 0 && names.FindIndex(n => string.Equals(n, saved, StringComparison.OrdinalIgnoreCase)) < 0)
+            {
+                LyricsFontCombo.Items.Add(new ComboBoxItem { Content = saved + " (not installed)", Tag = saved });
+            }
+            for (int i = 0; i < names.Count; i++)
+            {
+                LyricsFontCombo.Items.Add(new ComboBoxItem { Content = names[i], Tag = names[i] });
+            }
+        }
+
         private void LoadSettingsIntoUi()
         {
             _suppressEvents = true;
@@ -477,6 +520,7 @@ namespace DiffuseWindows
                 LyricsPaletteToggle.IsOn = _settings.WallpaperLyricsMatchPalette;
                 LyricsShadowToggle.IsOn = _settings.WallpaperLyricsShadow;
                 SelectComboByTag(LyricsWeightCombo, _settings.WallpaperLyricsWeight, 3);
+                SelectComboByTag(LyricsFontCombo, _settings.WallpaperLyricsFont, 0);
                 LyricsGlowSlider.Value = _settings.WallpaperLyricsGlow;
                 LyricsOffsetSlider.Value = _settings.WallpaperLyricsOffsetMs;
                 LyricsHidePausedToggle.IsOn = _settings.WallpaperLyricsHideWhenPaused;
@@ -588,6 +632,7 @@ namespace DiffuseWindows
             _settings.WallpaperLyricsMatchPalette = LyricsPaletteToggle.IsOn;
             _settings.WallpaperLyricsShadow = LyricsShadowToggle.IsOn;
             _settings.WallpaperLyricsWeight = ComboTag(LyricsWeightCombo, "bold");
+            _settings.WallpaperLyricsFont = ComboTag(LyricsFontCombo, "");
             _settings.WallpaperLyricsGlow = (float)LyricsGlowSlider.Value;
             _settings.WallpaperLyricsOffsetMs = (int)Math.Round(LyricsOffsetSlider.Value);
             _settings.WallpaperLyricsHideWhenPaused = LyricsHidePausedToggle.IsOn;

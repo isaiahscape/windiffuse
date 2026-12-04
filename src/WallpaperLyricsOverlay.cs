@@ -33,6 +33,8 @@ namespace DiffuseWindows
         public bool Shadow = true;
         /// <summary>light | regular | semibold | bold | black</summary>
         public string Weight = "bold";
+        /// <summary>Installed font family for the lyrics; empty = the built-in script-aware default.</summary>
+        public string Font = "";
         /// <summary>Glow around sung words, 0 = off, 1 = strongest.</summary>
         public float Glow = 0.6f;
         /// <summary>Shifts lyrics timing; positive shows lyrics earlier.</summary>
@@ -53,6 +55,7 @@ namespace DiffuseWindows
                 WordSweep = s.WallpaperLyricsWordSweep,
                 Shadow = s.WallpaperLyricsShadow,
                 Weight = s.WallpaperLyricsWeight,
+                Font = s.WallpaperLyricsFont ?? "",
                 Glow = s.WallpaperLyricsGlow,
                 OffsetMs = s.WallpaperLyricsOffsetMs,
                 HideWhenPaused = s.WallpaperLyricsHideWhenPaused
@@ -72,6 +75,7 @@ namespace DiffuseWindows
                    WordSweep == o.WordSweep &&
                    Shadow == o.Shadow &&
                    Weight == o.Weight &&
+                   Font == o.Font &&
                    Glow == o.Glow &&
                    OffsetMs == o.OffsetMs &&
                    HideWhenPaused == o.HideWhenPaused;
@@ -501,7 +505,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 columnWidth = Math.Min(columnWidth, screenWidth * SideColumnFraction);
             }
             int maxWidth = (int)Math.Max(1f, columnWidth);
-            string key = maxWidth + "|" + textPx + "|" + _style.Weight + "|" + _style.Alignment + "|" + _style.Shadow;
+            string key = maxWidth + "|" + textPx + "|" + _style.Weight + "|" + _style.Font + "|" + _style.Alignment + "|" + _style.Shadow;
             if (key != _layoutKey)
             {
                 ClearTextures();
@@ -1108,8 +1112,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
             using (var format = (StringFormat)StringFormat.GenericTypographic.Clone())
             // Background vocals use the same weight as the main line, just smaller.
-            using (Font mainFont = CreateFont(mainText + (bgText ?? ""), textPx, _style.Weight))
-            using (Font bgFont = CreateFont(bgText ?? mainText, textPx * 0.72f, _style.Weight))
+            using (Font mainFont = CreateFont(mainText + (bgText ?? ""), textPx, _style.Weight, _style.Font))
+            using (Font bgFont = CreateFont(bgText ?? mainText, textPx * 0.72f, _style.Weight, _style.Font))
             using (var measureBmp = new Bitmap(1, 1, PixelFormat.Format32bppArgb))
             using (Graphics mg = Graphics.FromImage(measureBmp))
             {
@@ -1433,12 +1437,26 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         private static readonly Dictionary<string, FontFamily> FamilyCache = new Dictionary<string, FontFamily>();
 
         /// <summary>
-        /// Creates a UI font that covers the script (GDI+ font fallback for CJK is unreliable) at the
-        /// requested weight. GDI+ only knows regular/bold, so lighter and heavier weights use the
-        /// fonts' separate weight families ("Segoe UI Semibold", ...), falling back to regular/bold.
+        /// Creates the font for one line: the user's font when one is chosen and it has the line's
+        /// letters, otherwise a UI font that covers the script (GDI+ font fallback for CJK is
+        /// unreliable). GDI+ only knows regular/bold, so lighter and heavier weights use the fonts'
+        /// separate weight families ("Segoe UI Semibold", ...), falling back to regular/bold.
         /// </summary>
-        private static Font CreateFont(string text, float px, string weight)
+        private static Font CreateFont(string text, float px, string weight, string customFamily)
         {
+            if (!string.IsNullOrEmpty(customFamily))
+            {
+                try
+                {
+                    Font custom = TryCreateCustomFont(text, px, weight, customFamily);
+                    if (custom != null) return custom;
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Error("Lyrics font '" + customFamily + "' failed", ex);
+                }
+            }
+
             bool hangul = false, kana = false, han = false;
             foreach (char c in text ?? "")
             {
@@ -1482,6 +1500,155 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             FontStyle style = bold && family.IsStyleAvailable(FontStyle.Bold) ? FontStyle.Bold : FontStyle.Regular;
             return new Font(family, px, style, GraphicsUnit.Pixel);
         }
+
+        // How font families name their separate weight families; GDI+ matches names ignoring case.
+        private static readonly string[] LightSuffixes = { " Light", " Semilight", " Semi Light" };
+        private static readonly string[] SemiboldSuffixes = { " Semibold", " Semi Bold", " Demibold", " Demi Bold", " Demi" };
+        private static readonly string[] BlackSuffixes = { " Black", " Heavy", " ExtraBold", " Extra Bold", " UltraBold", " Ultra Bold" };
+
+        /// <summary>
+        /// The user's font at the requested weight, or null when it cannot draw this line: the
+        /// font is no longer installed, or it lacks some of the line's letters (a Latin display
+        /// font on a Japanese line), in which case the whole line uses the default font instead
+        /// of a mix of fallback glyphs.
+        /// </summary>
+        private static Font TryCreateCustomFont(string text, float px, string weight, string familyName)
+        {
+            FontFamily baseFamily = TryGetFamily(familyName);
+            if (baseFamily == null) return null;
+
+            string[] suffixes = null;
+            bool bold = false;
+            switch (weight)
+            {
+                case "light": suffixes = LightSuffixes; break;
+                case "regular": break;
+                case "semibold": suffixes = SemiboldSuffixes; break;
+                case "black": suffixes = BlackSuffixes; break;
+                default: bold = true; break;
+            }
+
+            FontFamily family = null;
+            if (suffixes != null)
+            {
+                for (int i = 0; i < suffixes.Length && family == null; i++) family = TryGetFamily(familyName + suffixes[i]);
+            }
+            if (family == null)
+            {
+                family = baseFamily;
+                // A missing light variant degrades to regular, a missing heavy one to bold.
+                if (suffixes != null) bold = weight != "light";
+            }
+
+            FontStyle style;
+            if (!TryPickStyle(family, bold, out style))
+            {
+                if (family == baseFamily || !TryPickStyle(baseFamily, bold, out style)) return null;
+                family = baseFamily;
+            }
+            if (!HasLetters(family, style, text)) return null;
+            return new Font(family, px, style, GraphicsUnit.Pixel);
+        }
+
+        /// <summary>Some families ship without a regular (or bold) face; take the nearest one they have.</summary>
+        private static bool TryPickStyle(FontFamily family, bool bold, out FontStyle style)
+        {
+            FontStyle[] order = bold
+                ? new[] { FontStyle.Bold, FontStyle.Regular, FontStyle.Bold | FontStyle.Italic, FontStyle.Italic }
+                : new[] { FontStyle.Regular, FontStyle.Bold, FontStyle.Italic, FontStyle.Bold | FontStyle.Italic };
+            for (int i = 0; i < order.Length; i++)
+            {
+                if (family.IsStyleAvailable(order[i])) { style = order[i]; return true; }
+            }
+            style = FontStyle.Regular;
+            return false;
+        }
+
+        // Family + style -> letter -> whether the font has a glyph for it.
+        private static readonly Dictionary<string, Dictionary<char, bool>> GlyphCache = new Dictionary<string, Dictionary<char, bool>>();
+
+        /// <summary>True when the font itself (no fallback) has a glyph for every letter of <paramref name="text"/>.</summary>
+        private static bool HasLetters(FontFamily family, FontStyle style, string text)
+        {
+            if (string.IsNullOrEmpty(text)) return true;
+            lock (GlyphCache)
+            {
+                string key = family.Name + "|" + (int)style;
+                Dictionary<char, bool> known;
+                if (!GlyphCache.TryGetValue(key, out known))
+                {
+                    known = new Dictionary<char, bool>();
+                    GlyphCache[key] = known;
+                }
+
+                // Letters only: punctuation and symbols a font lacks are fine as fallback glyphs.
+                bool missing = false;
+                StringBuilder unknown = null;
+                foreach (char c in text)
+                {
+                    if (!char.IsLetter(c)) continue;
+                    bool has;
+                    if (known.TryGetValue(c, out has))
+                    {
+                        if (!has) missing = true;
+                        continue;
+                    }
+                    if (unknown == null) unknown = new StringBuilder();
+                    known[c] = true; // dedupes repeats; set for real below
+                    unknown.Append(c);
+                }
+                if (unknown == null) return !missing;
+
+                string chars = unknown.ToString();
+                var glyphs = new ushort[chars.Length];
+                bool measured = false;
+                using (var font = new Font(family, 32f, style, GraphicsUnit.Pixel))
+                {
+                    IntPtr hfont = font.ToHfont();
+                    IntPtr hdc = CreateCompatibleDC(IntPtr.Zero);
+                    try
+                    {
+                        IntPtr previous = SelectObject(hdc, hfont);
+                        measured = GetGlyphIndicesW(hdc, chars, chars.Length, glyphs, GgiMarkNonexistingGlyphs) != GdiError;
+                        SelectObject(hdc, previous);
+                    }
+                    finally
+                    {
+                        DeleteDC(hdc);
+                        DeleteObject(hfont);
+                    }
+                }
+                // If GDI cannot tell, trust the user's choice.
+                if (!measured) return !missing;
+
+                for (int i = 0; i < chars.Length; i++)
+                {
+                    bool has = glyphs[i] != MissingGlyph;
+                    known[chars[i]] = has;
+                    if (!has) missing = true;
+                }
+                return !missing;
+            }
+        }
+
+        private const uint GgiMarkNonexistingGlyphs = 1;
+        private const uint GdiError = 0xFFFFFFFF;
+        private const ushort MissingGlyph = 0xFFFF;
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteObject(IntPtr obj);
+
+        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint GetGlyphIndicesW(IntPtr hdc, string text, int count, [Out] ushort[] glyphs, uint flags);
 
         private static FontFamily TryGetFamily(string name)
         {

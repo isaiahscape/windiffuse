@@ -417,6 +417,18 @@
                                 <ToggleSwitch x:Name="LyricsShadowToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" />
                             </Grid>
 
+                            <Grid ColumnSpacing="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="180" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel VerticalAlignment="Center">
+                                    <TextBlock Text="Font" />
+                                    <TextBlock Text="Any font installed on this PC" FontSize="11.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </StackPanel>
+                                <ComboBox x:Name="LyricsFontCombo" Grid.Column="1" HorizontalAlignment="Stretch" MaxDropDownHeight="320" />
+                            </Grid>
+
                             <Grid ColumnSpacing="12">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />

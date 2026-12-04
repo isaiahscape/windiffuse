@@ -40,7 +40,7 @@
 - **Wallpaper Lyrics (off by default):**
   - Shows synced lyrics of the playing song on the wallpaper, following the SMTC playback position, with a word-by-word highlight when the source has word timing.
   - Lyrics come from **[LyricsPlus](https://github.com/ibratabian17/LyricsPlus)** (default; word-synced, with background vocals), **LRCLIB**, **NetEase Cloud Music** or **QQ Music**; the chosen source is tried first and the others are used as fallback.
-  - Adjustable size, position, opacity, visible lines, alignment, album-color tint, shadow, bold text and hide-when-paused.
+  - Adjustable font (any installed font), font weight, size, position, opacity, visible lines, alignment, album-color tint, shadow, glow and hide-when-paused.
 
 ### Screenshots
 
