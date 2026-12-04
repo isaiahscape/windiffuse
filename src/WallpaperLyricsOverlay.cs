@@ -86,7 +86,8 @@ namespace DiffuseWindows
     /// Draws synced lyrics on top of the wallpaper. Each line is laid out once with GDI+ into a
     /// premultiplied white texture (text + soft shadow). Per frame each line follows its own spring
     /// (staggered so a line change ripples down the list), inactive lines shrink, dim and blur with
-    /// distance, and the shader lights the active line word by word with a soft, slightly lifted edge.
+    /// distance, the top and bottom rows melt toward the block's edges, and the shader lights the
+    /// active line word by word with a soft, slightly lifted edge.
     ///
     /// All methods must be called on the renderer's thread.
     /// </summary>
@@ -107,6 +108,9 @@ namespace DiffuseWindows
         private const double FadeRate = 0.09;
         private const float StaggerSeconds = 0.05f;
         private const float InactiveScale = 0.94f;
+        // The top and bottom rows of a 3 or 5 line view melt away: on top of the per-distance
+        // blur, they blur progressively toward the outer edge of the block.
+        private const float EdgeBlurEm = 0.16f;
         // Glow: a soft halo (baked blur of the glyphs) added around sung text. Every sung word gets
         // GlowBase; long held words (Apple Music / Cider style) swell up to full strength.
         private const int MaxGlowSegments = 4;
@@ -135,6 +139,7 @@ namespace DiffuseWindows
             public fixed float Rows[MaxSweepRows * 4]; // per row: top, bottom, sweep x, unused
             public Vector4 Glow;    // base glow, segment count, unused, falloff in texels
             public fixed float GlowSegs[MaxGlowSegments * 8]; // per segment: left, right, top, bottom; intensity, 0, 0, 0
+            public Vector4 Edge;    // edge blur in texels (< 0 grows toward the top, > 0 toward the bottom), ramp start y, ramp end y, unused
         }
 
         private sealed class LineAnim
@@ -145,6 +150,7 @@ namespace DiffuseWindows
             public float Blur;
             public float Alpha;
             public float GlowLevel;
+            public float Edge; // -1 = top row of the block, +1 = bottom row, 0 = inside it
         }
 
         private const string SpriteVsHlsl = @"
@@ -160,6 +166,7 @@ cbuffer SpriteParams : register(b0) {
     float4 u_rows[8];
     float4 u_glow;
     float4 u_glowSeg[8];
+    float4 u_edge;
 };
 struct VSOut {
     float4 pos : SV_Position;
@@ -191,21 +198,43 @@ cbuffer SpriteParams : register(b0) {
     float4 u_rows[8];
     float4 u_glow;
     float4 u_glowSeg[8];
+    float4 u_edge;
 };
 Texture2D tex0 : register(t0);
 SamplerState samp0 : register(s0);
 
-float4 SampleBlurred(float2 uv) {
-    float4 centre = tex0.SampleLevel(samp0, uv, 0);
-    if (u_blur < 0.35) return centre;
+// Blur radius in texels at texture row y: the line's own blur plus, on the block's top and
+// bottom rows, a ramp that grows toward the outer edge.
+float BlurRadius(float y) {
+    float ramp = smoothstep(u_edge.y, u_edge.z, y);
+    if (u_edge.x < 0.0) ramp = 1.0 - ramp;
+    return u_blur + abs(u_edge.x) * ramp;
+}
+
+// Golden-angle spiral directions.
+static const float2 BlurDir[16] = {
+    float2(1.00000, 0.00000), float2(-0.73737, 0.67549), float2(0.08743, -0.99617), float2(0.60844, 0.79360),
+    float2(-0.98471, -0.17418), float2(0.84376, -0.53673), float2(-0.25960, 0.96572), float2(-0.46091, -0.88745),
+    float2(0.93932, 0.34304), float2(-0.92435, 0.38156), float2(0.42385, -0.90573), float2(0.29928, 0.95416),
+    float2(-0.86521, -0.50141), float2(0.97668, -0.21472), float2(-0.57513, 0.81806), float2(-0.12851, -0.99171)
+};
+
+// Gaussian-weighted spiral of taps. Wide blurs read a slightly coarser mip so each tap covers
+// the gap to its neighbours; the level stays near full size, because a blur built from a
+// much smaller mip shows that mip's texel grid as blocks. The tap count follows the line's
+// widest blur, so it is constant across the line and lightly blurred lines stay cheap.
+float4 SampleBlurred(float2 uv, float radius) {
+    if (radius < 0.35) return tex0.SampleLevel(samp0, uv, 0);
+    float lod = clamp(log2(radius) - 2.5, 0.0, 1.5);
     float2 texel = 1.0 / u_tex.xy;
-    float4 acc = centre;
+    float taps = clamp(floor((u_blur + abs(u_edge.x)) * 1.5 + 4.0), 6.0, 16.0);
+    float4 acc = tex0.SampleLevel(samp0, uv, lod);
     float wsum = 1.0;
-    [unroll] for (int i = 0; i < 16; i++) {
-        float r = sqrt((i + 0.5) / 16.0) * u_blur;
-        float ang = i * 2.39996323;
-        float w = exp(-2.0 * r * r / (u_blur * u_blur));
-        acc += tex0.SampleLevel(samp0, uv + float2(cos(ang), sin(ang)) * r * texel, 0) * w;
+    [loop] for (int i = 0; i < 16; i++) {
+        if (i >= taps) break;
+        float r = sqrt((i + 0.5) / taps) * radius;
+        float w = exp(-2.0 * r * r / (radius * radius));
+        acc += tex0.SampleLevel(samp0, uv + BlurDir[i] * r * texel, lod) * w;
         wsum += w;
     }
     return acc / wsum;
@@ -242,9 +271,10 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     }
     float2 lift = float2(0.0, u_tex.w / u_tex.y);
     // b = text coverage, g = glow halo, a = text + shadow coverage.
-    float4 s = SampleBlurred(uv + lift * litText);
+    float radius = BlurRadius(tp.y);
+    float4 s = SampleBlurred(uv + lift * litText, radius);
     float4 sh = s;
-    if (sweeping) sh = SampleBlurred(uv + lift * litSoft);
+    if (sweeping) sh = SampleBlurred(uv + lift * litSoft, radius);
     float textDim = lerp(u_tex.z, 1.0, litText);
     float shadowDim = lerp(u_tex.z, 1.0, litSoft);
     float4 c;
@@ -290,6 +320,13 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             public List<Row> Rows = new List<Row>();
             /// <summary>How far each row's box is extended past its glyphs to cover their shadow.</summary>
             public float RowPad;
+            /// <summary>Empty border around the text, room for its shadow and glow.</summary>
+            public int Pad;
+            /// <summary>
+            /// Horizontal span that holds the text plus its shadow, glow and blur. The texture is
+            /// as wide as the whole column; drawing only this span skips the empty rest.
+            /// </summary>
+            public float DrawLeft, DrawRight;
 
             public void Dispose()
             {
@@ -688,6 +725,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                         float startY = targetY + (anchorChanged ? enterShift : 0f);
                         a = new LineAnim { Y = startY, LeadY = startY, SpringTargetY = startY, PendingY = targetY, Delay = anchorChanged ? stagger : 0f };
                         if (isActive) a.Scale = 1f;
+                        a.Edge = EdgeTarget(index, anchor, context, isActive); // lines enter already melted
                         _anim[index] = a;
                     }
                     else if (Math.Abs(a.PendingY - targetY) > 0.5f)
@@ -711,6 +749,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                     a.Alpha += (targetAlpha - a.Alpha) * fade;
                     a.Blur += (targetBlur - a.Blur) * fade;
                     a.GlowLevel += ((isActive ? 1f : 0f) - a.GlowLevel) * fade;
+                    a.Edge += (EdgeTarget(index, anchor, context, isActive) - a.Edge) * fade;
                     if (a.Alpha < 0.01f) continue;
 
                     float x = LineX(screenWidth, margin, maxWidth, tex);
@@ -730,7 +769,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                     float lineAlpha = a.Alpha * globalAlpha;
                     DrawLine(tex, dst, r, g, b, lineAlpha, rgbScale, a.Blur / Math.Max(0.1f, s),
                         sweeping ? SungDimAlpha : 1f, textPx * 0.05f, sweeping, position, textPx * 0.6f,
-                        _style.Glow * a.GlowLevel, textPx * GlowRadiusEm, screenWidth, screenHeight);
+                        _style.Glow * a.GlowLevel, textPx * GlowRadiusEm, screenWidth, screenHeight,
+                        a.Edge * textPx * EdgeBlurEm / Math.Max(0.1f, s));
                 }
 
                 DrawDots(dotsAfter, dotsTop, dotsFrom, dotsTo, position, dt, textPx, margin, maxWidth,
@@ -742,6 +782,19 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             }
 
             EvictTextures(anchor - context - 3, Math.Max(anchor + context + 3, last + 2));
+        }
+
+        /// <summary>
+        /// -1 for the top row of the visible block, +1 for the bottom row (and for the rows just
+        /// outside it, which are fading in or out), 0 inside the block. A single-line view has
+        /// no rows to melt.
+        /// </summary>
+        private static float EdgeTarget(int index, int anchor, int context, bool isActive)
+        {
+            if (context < 1 || isActive) return 0f;
+            if (index <= anchor - context) return -1f;
+            if (index >= anchor + context) return 1f;
+            return 0f;
         }
 
         private static float DotSize(float textPx)
@@ -1042,20 +1095,29 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             float r, float g, float b, float alpha, float rgbScale,
             float blurTexels, float unsungAlpha, float liftTexels,
             bool sweeping, long position, float featherTexels,
-            float glowStrength, float glowRadiusTexels, int screenWidth, int screenHeight)
+            float glowStrength, float glowRadiusTexels, int screenWidth, int screenHeight,
+            float edgeBlurTexels = 0f)
         {
             if (alpha <= 0f || dst.Z <= 0f || dst.W <= 0f) return;
+            float u0 = 0f, u1 = 1f;
+            if (tex.DrawRight > tex.DrawLeft)
+            {
+                u0 = tex.DrawLeft / tex.Width;
+                u1 = tex.DrawRight / tex.Width;
+            }
             var p = new SpriteParams
             {
-                Dst = dst,
-                Uv = new Vector4(0f, 0f, 1f, 1f),
+                Dst = new Vector4(dst.X + dst.Z * u0, dst.Y, dst.Z * (u1 - u0), dst.W),
+                Uv = new Vector4(u0, 0f, u1, 1f),
                 Tint = new Vector4(r * alpha, g * alpha, b * alpha, alpha),
                 ScreenW = screenWidth,
                 ScreenH = screenHeight,
                 RgbScale = rgbScale,
                 Blur = blurTexels,
                 Tex = new Vector4(tex.Width, tex.Height, unsungAlpha, sweeping ? liftTexels : 0f),
-                Sweep = new Vector4(featherTexels, 0f, sweeping ? 1f : 0f, tex.RowPad)
+                Sweep = new Vector4(featherTexels, 0f, sweeping ? 1f : 0f, tex.RowPad),
+                // The ramp spans the text itself, not the padding around it.
+                Edge = new Vector4(edgeBlurTexels, tex.Pad, Math.Max(tex.Pad + 1f, tex.Height - tex.Pad), 0f)
             };
             if (sweeping)
             {
@@ -1153,7 +1215,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 int height = Math.Max(1, (int)Math.Ceiling(mainH + bgGap + bgH) + pad * 2);
                 float shadowPad = shadowRadius * 1.2f;
 
-                var result = new LineTexture { Width = width, Height = height, Align = lineAlign, RowPad = shadowPad };
+                var result = new LineTexture { Width = width, Height = height, Align = lineAlign, RowPad = shadowPad, Pad = pad };
                 // The narrower wrap box sits on the aligned side of the full-width column.
                 var mainRect = new RectangleF(pad + AlignOffset(lineAlign, maxWidth, mainW), pad, mainW, mainH + textPx);
                 var bgRect = new RectangleF(pad + AlignOffset(lineAlign, maxWidth, bgW), pad + mainH + bgGap, bgW, bgH + textPx);
@@ -1181,6 +1243,20 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
                     byte[] pixels = ComposePremultiplied(bmp, shadowRadius, textPx * 0.06f, textPx * GlowRadiusEm);
                     UploadTexture(result, pixels, width, height);
+                }
+
+                // Rows are already widened by shadowPad; measure from the glyphs themselves.
+                float inkLeft = float.MaxValue, inkRight = float.MinValue;
+                for (int i = 0; i < result.Rows.Count; i++)
+                {
+                    inkLeft = Math.Min(inkLeft, result.Rows[i].Left + shadowPad);
+                    inkRight = Math.Max(inkRight, result.Rows[i].Right - shadowPad);
+                }
+                if (inkRight > inkLeft)
+                {
+                    float spill = pad + textPx * (EdgeBlurEm + 0.12f);
+                    result.DrawLeft = (float)Math.Max(0.0, Math.Floor(inkLeft - spill));
+                    result.DrawRight = (float)Math.Min(width, Math.Ceiling(inkRight + spill));
                 }
                 return result;
             }
@@ -1435,21 +1511,63 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             }
         }
 
-        private unsafe void UploadTexture(LineTexture target, byte[] pixels, int width, int height)
+        // The blur reads at most level 1.5 (see SampleBlurred).
+        private const int MaxMipLevels = 3;
+
+        private void UploadTexture(LineTexture target, byte[] pixels, int width, int height)
         {
+            // Mip chain by 2x2 averaging; the pixels are premultiplied, so averaging is exact.
+            var levels = new List<byte[]> { pixels };
+            var widths = new List<int> { width };
+            int w = width, h = height;
+            while (levels.Count < MaxMipLevels && (w > 1 || h > 1))
+            {
+                int nw = Math.Max(1, w / 2), nh = Math.Max(1, h / 2);
+                byte[] src = levels[levels.Count - 1];
+                var dst = new byte[nw * nh * 4];
+                for (int y = 0; y < nh; y++)
+                {
+                    int y0 = Math.Min(h - 1, y * 2) * w, y1 = Math.Min(h - 1, y * 2 + 1) * w;
+                    for (int x = 0; x < nw; x++)
+                    {
+                        int x0 = Math.Min(w - 1, x * 2), x1 = Math.Min(w - 1, x * 2 + 1);
+                        int a = (y0 + x0) * 4, b = (y0 + x1) * 4, c = (y1 + x0) * 4, d = (y1 + x1) * 4;
+                        int o = (y * nw + x) * 4;
+                        for (int k = 0; k < 4; k++) dst[o + k] = (byte)((src[a + k] + src[b + k] + src[c + k] + src[d + k] + 2) >> 2);
+                    }
+                }
+                levels.Add(dst);
+                widths.Add(nw);
+                w = nw;
+                h = nh;
+            }
+
             var desc = new Texture2DDescription(
                 Format.B8G8R8A8_UNorm,
                 (uint)width,
                 (uint)height,
                 1,
-                1,
+                (uint)levels.Count,
                 BindFlags.ShaderResource,
                 ResourceUsage.Immutable
             );
-            fixed (byte* p = pixels)
+            var handles = new GCHandle[levels.Count];
+            try
             {
-                var sub = new SubresourceData((IntPtr)p, (uint)(width * 4));
-                target.Texture = _device.CreateTexture2D(desc, new SubresourceData[] { sub });
+                var subs = new SubresourceData[levels.Count];
+                for (int i = 0; i < levels.Count; i++)
+                {
+                    handles[i] = GCHandle.Alloc(levels[i], GCHandleType.Pinned);
+                    subs[i] = new SubresourceData(handles[i].AddrOfPinnedObject(), (uint)(widths[i] * 4));
+                }
+                target.Texture = _device.CreateTexture2D(desc, subs);
+            }
+            finally
+            {
+                for (int i = 0; i < handles.Length; i++)
+                {
+                    if (handles[i].IsAllocated) handles[i].Free();
+                }
             }
             target.Srv = _device.CreateShaderResourceView(target.Texture);
         }
