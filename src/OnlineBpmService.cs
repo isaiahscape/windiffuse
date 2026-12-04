@@ -37,14 +37,14 @@ namespace DiffuseWindows
         private static readonly Regex NonWord = new Regex(@"[^\p{L}\p{N}\s]+", RegexOptions.Compiled);
 
         private readonly HttpClient _http;
-        private readonly HttpClient _ciderHttp;
+        private readonly CiderApi _cider;
         private readonly ConcurrentDictionary<string, OnlineBpmResult> _cache = new ConcurrentDictionary<string, OnlineBpmResult>(StringComparer.OrdinalIgnoreCase);
 
-        public OnlineBpmService()
+        public OnlineBpmService(CiderApi cider)
         {
+            _cider = cider;
             _http = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
             _http.DefaultRequestHeaders.UserAgent.ParseAdd("DiffuseWindows/1.0");
-            _ciderHttp = new HttpClient { Timeout = TimeSpan.FromMilliseconds(900) };
         }
 
         public async Task<OnlineBpmResult> LookupAsync(string title, string artist, string sourceApp, CancellationToken ct)
@@ -141,8 +141,11 @@ namespace DiffuseWindows
         {
             try
             {
-                string json = await _ciderHttp.GetStringAsync("http://127.0.0.1:10767/api/v1/playback/now-playing", ct).ConfigureAwait(false);
-                var doc = Deserialize<CiderNowPlayingResponse>(json);
+                // Needs the token the lyrics lookup obtains; without one Cider answers 403.
+                if (_cider == null || !_cider.HasToken) return null;
+                CiderApi.Response resp = await _cider.GetAsync("/api/v1/playback/now-playing", TimeSpan.FromMilliseconds(900), ct).ConfigureAwait(false);
+                if (!resp.Ok) return null;
+                var doc = Deserialize<CiderNowPlayingResponse>(resp.Body);
                 return doc != null ? doc.Info : null;
             }
             catch
@@ -296,7 +299,6 @@ namespace DiffuseWindows
         public void Dispose()
         {
             _http.Dispose();
-            _ciderHttp.Dispose();
         }
 
         private sealed class DeezerTrackCandidate

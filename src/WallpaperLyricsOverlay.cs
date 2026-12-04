@@ -348,6 +348,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             {
                 if (line.Agent != null && !order.Contains(line.Agent)) order.Add(line.Agent);
             }
+            // A duet voice can sing first; it still belongs on the secondary side.
+            if (order.Remove(LyricsLine.MainVoice)) order.Insert(0, LyricsLine.MainVoice);
             if (order.Count >= 2)
             {
                 for (int i = 0; i < order.Count; i++) _agentSide[order[i]] = i % 2;
