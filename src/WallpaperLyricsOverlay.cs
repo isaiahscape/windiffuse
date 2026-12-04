@@ -131,7 +131,7 @@ namespace DiffuseWindows
             public float RgbScale;
             public float Blur;      // blur radius in texels
             public Vector4 Tex;     // texture w, h, unsung alpha factor, lift in texels
-            public Vector4 Sweep;   // feather in texels, row count, sweep enabled, unused
+            public Vector4 Sweep;   // feather in texels, row count, sweep enabled, row shadow margin in texels
             public fixed float Rows[MaxSweepRows * 4]; // per row: top, bottom, sweep x, unused
             public Vector4 Glow;    // base glow, segment count, unused, falloff in texels
             public fixed float GlowSegs[MaxGlowSegments * 8]; // per segment: left, right, top, bottom; intensity, 0, 0, 0
@@ -175,7 +175,9 @@ VSOut main(uint id : SV_VertexID) {
 }";
 
         // Per pixel: find the text row, compute how far the word sweep has lit it (soft leading
-        // edge), lift lit glyphs slightly, and blur lines away from the active one.
+        // edge), lift lit glyphs slightly, and blur lines away from the active one. Glyphs take
+        // the state of their own row; shadow and glow spill into the neighbouring rows, so they
+        // blend the rows' states across the boundary instead of switching at a hard line.
         private const string SpritePsHlsl = @"
 cbuffer SpriteParams : register(b0) {
     float4 u_dst;
@@ -210,30 +212,46 @@ float4 SampleBlurred(float2 uv) {
 }
 
 float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    float lit = 1.0;
+    float litText = 1.0;
+    float litSoft = 1.0;
     float2 tp = uv * u_tex.xy;
-    if (u_sweep.z > 0.5) {
+    bool sweeping = u_sweep.z > 0.5;
+    if (sweeping) {
         int rowCount = (int)u_sweep.y;
-        int best = -1;
+        float f = u_sweep.x;
+        float margin = u_sweep.w;
+        float band = max(f * 0.5, 1.0);
         float bestD = 1e9;
+        float wsum = 0.0;
+        float lsum = 0.0;
         [loop] for (int i = 0; i < 8; i++) {
             if (i >= rowCount) break;
             float4 r = u_rows[i];
-            float d = tp.y < r.x ? r.x - tp.y : (tp.y > r.y ? tp.y - r.y : 0.0);
-            if (d < bestD) { bestD = d; best = i; }
+            // The row's own glyph cell, without the shadow margin (margins of stacked rows overlap).
+            float top = r.x + margin;
+            float bottom = r.y - margin;
+            float d = tp.y < top ? top - tp.y : (tp.y > bottom ? tp.y - bottom : 0.0);
+            float l = 1.0 - smoothstep(r.z - f * 0.35, r.z + f * 0.65, tp.x);
+            if (d < bestD) { bestD = d; litText = l; }
+            float w = saturate(1.0 - d / band);
+            w *= w;
+            wsum += w;
+            lsum += w * l;
         }
-        if (best >= 0) {
-            float sx = u_rows[best].z;
-            float f = u_sweep.x;
-            lit = 1.0 - smoothstep(sx - f * 0.35, sx + f * 0.65, tp.x);
-        }
+        litSoft = wsum > 1e-4 ? lsum / wsum : litText;
     }
-    float2 suv = uv + float2(0.0, u_tex.w * lit / u_tex.y);
+    float2 lift = float2(0.0, u_tex.w / u_tex.y);
     // b = text coverage, g = glow halo, a = text + shadow coverage.
-    float4 s = SampleBlurred(suv);
-    float4 c = float4(u_tint.rgb * s.b, u_tint.a * s.a) * lerp(u_tex.z, 1.0, lit);
+    float4 s = SampleBlurred(uv + lift * litText);
+    float4 sh = s;
+    if (sweeping) sh = SampleBlurred(uv + lift * litSoft);
+    float textDim = lerp(u_tex.z, 1.0, litText);
+    float shadowDim = lerp(u_tex.z, 1.0, litSoft);
+    float4 c;
+    c.rgb = u_tint.rgb * s.b * textDim;
+    c.a = u_tint.a * (s.b * textDim + max(sh.a - sh.b, 0.0) * shadowDim);
 
-    float glow = u_glow.x * lit;
+    float glow = u_glow.x * litSoft;
     int segs = (int)u_glow.y;
     float R = u_glow.w;
     [loop] for (int k = 0; k < 4; k++) {
@@ -245,7 +263,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     }
     // Additive light (alpha untouched) so the halo brightens whatever is behind it. Kept off
     // the glyphs themselves so held words glow without washing out.
-    c.rgb += u_tint.rgb * s.g * (1.0 - s.b) * min(glow, 1.0) * 0.8;
+    c.rgb += u_tint.rgb * sh.g * (1.0 - s.b) * min(glow, 1.0) * 0.8;
     c.rgb *= u_rgbScale;
     return c;
 }";
@@ -270,6 +288,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
             public int Height;
             public string Align = "center";
             public List<Row> Rows = new List<Row>();
+            /// <summary>How far each row's box is extended past its glyphs to cover their shadow.</summary>
+            public float RowPad;
 
             public void Dispose()
             {
@@ -1035,7 +1055,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 RgbScale = rgbScale,
                 Blur = blurTexels,
                 Tex = new Vector4(tex.Width, tex.Height, unsungAlpha, sweeping ? liftTexels : 0f),
-                Sweep = new Vector4(featherTexels, 0f, sweeping ? 1f : 0f, 0f)
+                Sweep = new Vector4(featherTexels, 0f, sweeping ? 1f : 0f, tex.RowPad)
             };
             if (sweeping)
             {
@@ -1133,7 +1153,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
                 int height = Math.Max(1, (int)Math.Ceiling(mainH + bgGap + bgH) + pad * 2);
                 float shadowPad = shadowRadius * 1.2f;
 
-                var result = new LineTexture { Width = width, Height = height, Align = lineAlign };
+                var result = new LineTexture { Width = width, Height = height, Align = lineAlign, RowPad = shadowPad };
                 // The narrower wrap box sits on the aligned side of the full-width column.
                 var mainRect = new RectangleF(pad + AlignOffset(lineAlign, maxWidth, mainW), pad, mainW, mainH + textPx);
                 var bgRect = new RectangleF(pad + AlignOffset(lineAlign, maxWidth, bgW), pad + mainH + bgGap, bgW, bgH + textPx);
