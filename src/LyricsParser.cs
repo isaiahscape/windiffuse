@@ -29,6 +29,10 @@ namespace DiffuseWindows
 
     public sealed class LyricsLine
     {
+        /// <summary>Agents for sources that only flag the second voice (Cider's isDuet): the main voice always takes the primary side.</summary>
+        public const string MainVoice = "voice:main";
+        public const string DuetVoice = "voice:duet";
+
         public long Timestamp;
         public string Agent;
         public string Text = "";

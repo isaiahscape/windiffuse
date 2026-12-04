@@ -332,6 +332,7 @@
                                 </StackPanel>
                                 <ComboBox x:Name="LyricsSourceCombo" Grid.Column="1" HorizontalAlignment="Stretch">
                                     <ComboBoxItem Content="LyricsPlus" Tag="lyricsplus" />
+                                    <ComboBoxItem Content="Cider (Apple Music)" Tag="cider" />
                                     <ComboBoxItem Content="LRCLIB" Tag="lrclib" />
                                     <ComboBoxItem Content="NetEase Cloud Music" Tag="netease" />
                                     <ComboBoxItem Content="QQ Music" Tag="qqmusic" />

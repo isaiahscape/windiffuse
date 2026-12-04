@@ -25,9 +25,11 @@ namespace DiffuseWindows
         public const string LrcLib = "lrclib";
         public const string NetEase = "netease";
         public const string QqMusic = "qqmusic";
+        public const string Cider = "cider";
         public const string Default = LyricsPlus;
 
-        public static readonly string[] All = { LyricsPlus, LrcLib, NetEase, QqMusic };
+        // Fallback order after the preferred provider. Cider only answers for tracks Cider is playing.
+        public static readonly string[] All = { Cider, LyricsPlus, LrcLib, NetEase, QqMusic };
 
         public static string FromKey(string key)
         {
@@ -45,13 +47,15 @@ namespace DiffuseWindows
                 case LrcLib: return "LRCLIB";
                 case NetEase: return "NetEase";
                 case QqMusic: return "QQ Music";
+                case Cider: return "Cider";
                 default: return "LyricsPlus";
             }
         }
     }
 
     /// <summary>
-    /// Fetches synced lyrics from LyricsPlus, LRCLIB, NetEase Cloud Music and QQ Music.
+    /// Fetches synced lyrics from Cider (Apple Music, via its local API), LyricsPlus, LRCLIB,
+    /// NetEase Cloud Music and QQ Music.
     /// Port of the Android LyricsRepository (LyricsPlus added on Windows).
     /// </summary>
     internal sealed class LyricsRepository : IDisposable
@@ -96,12 +100,14 @@ namespace DiffuseWindows
         private static int _lyricsPlusServerIndex;
 
         private readonly HttpClient _http;
+        private readonly CiderApi _cider;
         private readonly object _cacheLock = new object();
         private readonly Dictionary<string, LyricsLookupResult> _cache = new Dictionary<string, LyricsLookupResult>();
         private readonly LinkedList<string> _cacheOrder = new LinkedList<string>();
 
-        public LyricsRepository()
+        public LyricsRepository(CiderApi cider)
         {
+            _cider = cider;
             // Per-request timeouts are applied in SendGetAsync.
             _http = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
         }
@@ -114,10 +120,13 @@ namespace DiffuseWindows
         /// <summary>
         /// Looks up lyrics with <paramref name="preferred"/> first. If it has no synced lyrics, the
         /// remaining providers are tried in order; the first synced result wins, otherwise the first
-        /// plain-text result is returned.
+        /// plain-text result is returned. <paramref name="sourceApp"/> is the SMTC app id; Cider is only
+        /// asked when it is the player. <paramref name="onStatus"/> reports waits the user should know about.
         /// </summary>
-        public async Task<LyricsLookupResult> FetchAsync(string title, string artist, string album, long durationMs, string preferred, CancellationToken ct)
+        public async Task<LyricsLookupResult> FetchAsync(string title, string artist, string album, long durationMs, string preferred,
+            string sourceApp, Action<string> onStatus, CancellationToken ct)
         {
+            bool fromCider = IsCiderSource(sourceApp);
             string cleanTitle = CleanTrackText(title ?? "");
             string cleanArtist = CleanTrackText(StripSourceSuffix(artist ?? ""));
             string cleanAlbum = CleanTrackText(album ?? "");
@@ -130,6 +139,7 @@ namespace DiffuseWindows
 
             var order = new List<string> { preferred };
             foreach (string p in LyricsProviders.All) if (p != preferred) order.Add(p);
+            if (!fromCider) order.Remove(LyricsProviders.Cider);
 
             LyricsLookupResult fallbackPlain = null;
             LyricsLookupResult chosen = null;
@@ -139,7 +149,9 @@ namespace DiffuseWindows
                 LyricsLookupResult result = null;
                 try
                 {
-                    result = await FetchFromAsync(provider, cleanTitle, cleanArtist, cleanAlbum, durationMs, ct).ConfigureAwait(false);
+                    result = provider == LyricsProviders.Cider
+                        ? await FetchFromCiderAsync(title ?? "", provider == preferred, onStatus, ct).ConfigureAwait(false)
+                        : await FetchFromAsync(provider, cleanTitle, cleanArtist, cleanAlbum, durationMs, ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -173,6 +185,248 @@ namespace DiffuseWindows
                 case LyricsProviders.LrcLib: return FetchFromLrcLibAsync(title, artist, album, durationMs, ct);
                 default: return FetchFromLyricsPlusAsync(title, artist, album, durationMs, ct);
             }
+        }
+
+        // region Cider (https://taproom.cider.sh/docs/api/lyrics)
+
+        private static readonly TimeSpan CiderNowPlayingTimeout = TimeSpan.FromSeconds(3);
+        // Cider walks its providers in turn on a cold fetch and closes the socket after 30 s.
+        private static readonly TimeSpan CiderLyricsTimeout = TimeSpan.FromSeconds(20);
+
+        internal static bool IsCiderSource(string sourceApp)
+        {
+            return !string.IsNullOrEmpty(sourceApp) && sourceApp.IndexOf("cider", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// Reads Cider's now-playing track, checks it is the track SMTC reported, then asks Cider for
+        /// that song's lyrics (Apple Music word timing when available). Shows Cider's consent dialog
+        /// for a token only when Cider is the preferred source (<paramref name="allowPrompt"/>).
+        /// </summary>
+        private async Task<LyricsLookupResult> FetchFromCiderAsync(string title, bool allowPrompt, Action<string> onStatus, CancellationToken ct)
+        {
+            if (_cider == null) return null;
+            if (!_cider.HasToken)
+            {
+                if (!allowPrompt) return null;
+                bool granted = await _cider.EnsureTokenAsync(
+                    () => { if (onStatus != null) onStatus("Approve Diffuse in Cider to read its lyrics…"); }, ct).ConfigureAwait(false);
+                if (!granted) return null;
+                if (onStatus != null) onStatus("Searching Cider…");
+            }
+
+            CiderApi.Response np = await _cider.GetAsync("/api/v2/playback/now-playing", CiderNowPlayingTimeout, ct).ConfigureAwait(false);
+            if (!np.Ok)
+            {
+                AppLogger.Info("Cider now-playing failed: " + CiderApi.Describe(np));
+                return null;
+            }
+            string songId, ciderTitle;
+            using (JsonDocument doc = JsonDocument.Parse(np.Body))
+            {
+                JsonElement data, playParams;
+                if (!TryGetObject(doc.RootElement, "data", out data)) return null;
+                ciderTitle = GetString(data, "name");
+                songId = "";
+                if (TryGetObject(data, "playParams", out playParams))
+                {
+                    songId = GetString(playParams, "catalogId");
+                    if (songId.Length == 0) songId = GetString(playParams, "id");
+                }
+            }
+            if (songId.Length == 0) return null;
+            if (!IsSameTitle(title, ciderTitle))
+            {
+                // The track changed between the SMTC update and this call; the next update retries.
+                AppLogger.Info("Cider is playing \"" + ciderTitle + "\", not \"" + title + "\"; skipping Cider lyrics");
+                return null;
+            }
+
+            CiderApi.Response resp = await _cider.GetAsync("/api/v2/lyrics/" + Uri.EscapeDataString(songId) + "?words=true",
+                CiderLyricsTimeout, ct).ConfigureAwait(false);
+            if (!resp.Ok)
+            {
+                if (resp.ErrorCode != "LYRICS_NOT_FOUND") AppLogger.Info("Cider lyrics failed: " + CiderApi.Describe(resp));
+                return null;
+            }
+            using (JsonDocument doc = JsonDocument.Parse(resp.Body))
+            {
+                JsonElement data;
+                if (!TryGetObject(doc.RootElement, "data", out data)) return null;
+                return ParseCiderLyrics(data, title);
+            }
+        }
+
+        private static bool IsSameTitle(string a, string b)
+        {
+            string x = NormalizeKey(CleanTrackText(a)), y = NormalizeKey(CleanTrackText(b));
+            if (x.Length == 0 || y.Length == 0) return false;
+            return x == y || x.Contains(y) || y.Contains(x);
+        }
+
+        /// <summary>
+        /// Parses Cider's lyrics payload: <c>lines[] = { start, end, text, empty, isDuet, isBackground, words[] }</c>
+        /// with times in seconds and <c>words[] = { start, end, text }</c> tokens of the line text.
+        /// Background lines become the background row of the main line they overlap; isDuet lines go
+        /// to the second voice.
+        /// </summary>
+        internal static LyricsLookupResult ParseCiderLyrics(JsonElement data, string title)
+        {
+            JsonElement linesEl;
+            if (!TryGetArray(data, "lines", out linesEl)) return null;
+            string timing = "";
+            JsonElement source;
+            if (TryGetObject(data, "source", out source)) timing = GetString(source, "timingType");
+            bool plain = string.Equals(timing, "None", StringComparison.OrdinalIgnoreCase);
+
+            var lines = new List<LyricsLine>();
+            bool anyTimed = false, anyDuet = false, anyMain = false;
+            foreach (JsonElement item in linesEl.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object || GetBool(item, "empty")) continue;
+                string text = GetString(item, "text").Trim();
+                if (text.Length == 0) continue;
+                long start = SecondsToMs(item, "start");
+                long end = Math.Max(start, SecondsToMs(item, "end"));
+                if (start > 0) anyTimed = true;
+                List<LyricsWord> words = plain ? new List<LyricsWord>() : MapCiderWords(item, text);
+
+                if (GetBool(item, "isBackground"))
+                {
+                    string bgText = StripBackgroundParens(text, words);
+                    if (bgText.Length == 0) continue;
+                    LyricsLine host = FindBackgroundHost(lines, start, end);
+                    if (host != null)
+                    {
+                        AppendBackground(host, bgText, words, start, end);
+                        continue;
+                    }
+                    text = bgText; // no main line to ride on: show it on its own
+                }
+                else if (GetBool(item, "isDuet")) anyDuet = true;
+                else anyMain = true;
+
+                lines.Add(new LyricsLine
+                {
+                    Timestamp = start,
+                    EndTimestamp = end,
+                    Text = text,
+                    Words = words,
+                    Agent = GetBool(item, "isDuet") ? LyricsLine.DuetVoice : LyricsLine.MainVoice
+                });
+            }
+
+            // Only a song with both voices is a duet; otherwise leave lines without a singer.
+            if (!(anyDuet && anyMain)) foreach (LyricsLine l in lines) l.Agent = null;
+
+            lines = CleanLyrics(lines, title);
+            if (lines.Count == 0) return null;
+            bool synced = !plain && anyTimed;
+            if (!synced)
+            {
+                foreach (LyricsLine l in lines)
+                {
+                    l.Words.Clear();
+                    l.BackgroundWords.Clear();
+                }
+            }
+            else
+            {
+                lines = lines.OrderBy(l => l.Timestamp).ToList(); // stable
+            }
+            return new LyricsLookupResult { Lines = lines, IsSynced = synced, HasWordTiming = synced && HasWordTiming(lines) };
+        }
+
+        /// <summary>Locates each word token in the line text, in order. Any token that cannot be found drops word timing for the line.</summary>
+        private static List<LyricsWord> MapCiderWords(JsonElement item, string text)
+        {
+            var words = new List<LyricsWord>();
+            JsonElement arr;
+            if (!TryGetArray(item, "words", out arr)) return words;
+            int cursor = 0;
+            foreach (JsonElement w in arr.EnumerateArray())
+            {
+                string token = GetString(w, "text").Trim();
+                if (token.Length == 0) continue;
+                int at = text.IndexOf(token, cursor, StringComparison.Ordinal);
+                if (at < 0) return new List<LyricsWord>();
+                long s = SecondsToMs(w, "start");
+                long e = Math.Max(SecondsToMs(w, "end"), s + 80);
+                words.Add(new LyricsWord(s, e, at, at + token.Length));
+                cursor = at + token.Length;
+            }
+            return words;
+        }
+
+        /// <summary>"(yes)" → "Yes", with word offsets moved onto the stripped text.</summary>
+        private static string StripBackgroundParens(string text, List<LyricsWord> words)
+        {
+            int lead = 0;
+            string t = text;
+            if (t.Length >= 2 && t[0] == '(' && t[t.Length - 1] == ')')
+            {
+                string inner = t.Substring(1, t.Length - 2);
+                lead = 1 + (inner.Length - inner.TrimStart().Length);
+                t = inner.Trim();
+            }
+            if (t.Length == 0) return "";
+            if (char.IsLower(t[0])) t = char.ToUpper(t[0], CultureInfo.CurrentCulture) + t.Substring(1);
+            for (int i = words.Count - 1; i >= 0; i--)
+            {
+                int s = Math.Max(0, Math.Min(t.Length, words[i].StartOffset - lead));
+                int e = Math.Max(0, Math.Min(t.Length, words[i].EndOffset - lead));
+                if (e > s) words[i] = words[i].WithOffsets(s, e);
+                else words.RemoveAt(i);
+            }
+            return t;
+        }
+
+        /// <summary>The latest main line whose time span overlaps the background vocal.</summary>
+        private static LyricsLine FindBackgroundHost(List<LyricsLine> lines, long start, long end)
+        {
+            for (int i = lines.Count - 1; i >= 0 && i >= lines.Count - 3; i--)
+            {
+                LyricsLine l = lines[i];
+                if (start < l.EndTimestamp + 500 && end > l.Timestamp) return l;
+            }
+            return null;
+        }
+
+        private static void AppendBackground(LyricsLine host, string text, List<LyricsWord> words, long start, long end)
+        {
+            if (string.IsNullOrEmpty(host.Background))
+            {
+                host.Background = text;
+                host.BackgroundWords = words;
+                host.BackgroundTimestamp = start;
+                host.BackgroundEndTimestamp = end;
+            }
+            else
+            {
+                int shift = host.Background.Length + 1;
+                host.Background += " " + text;
+                foreach (LyricsWord w in words) host.BackgroundWords.Add(w.WithOffsets(w.StartOffset + shift, w.EndOffset + shift));
+                host.BackgroundTimestamp = Math.Min(host.BackgroundTimestamp, start);
+                host.BackgroundEndTimestamp = Math.Max(host.BackgroundEndTimestamp, end);
+            }
+            host.EndTimestamp = Math.Max(host.EndTimestamp, end);
+        }
+
+        private static long SecondsToMs(JsonElement obj, string name)
+        {
+            JsonElement el;
+            double d;
+            if (obj.ValueKind != JsonValueKind.Object || !obj.TryGetProperty(name, out el)) return 0;
+            if (el.ValueKind == JsonValueKind.Number && el.TryGetDouble(out d)) return (long)Math.Round(d * 1000.0);
+            if (el.ValueKind == JsonValueKind.String &&
+                double.TryParse(el.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out d)) return (long)Math.Round(d * 1000.0);
+            return 0;
+        }
+
+        private static bool GetBool(JsonElement obj, string name)
+        {
+            JsonElement el;
+            return obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(name, out el) && el.ValueKind == JsonValueKind.True;
         }
 
         // region LyricsPlus (https://github.com/ibratabian17/LyricsPlus)

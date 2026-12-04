@@ -21,8 +21,9 @@ namespace DiffuseWindows
         private TrayIconHost _trayIcon;
         private MediaSessionWatcher _mediaWatcher;
         private WasapiAudioMonitor _audioMonitor;
-        private readonly OnlineBpmService _onlineBpmService = new OnlineBpmService();
-        private readonly LyricsRepository _lyricsRepository = new LyricsRepository();
+        private readonly CiderApi _ciderApi;
+        private readonly OnlineBpmService _onlineBpmService;
+        private readonly LyricsRepository _lyricsRepository;
 
         private MediaStateSnapshot _lastMedia;
         private Bitmap _currentAlbumArt;
@@ -52,6 +53,9 @@ namespace DiffuseWindows
         public App()
         {
             InitializeComponent();
+            _ciderApi = new CiderApi();
+            _onlineBpmService = new OnlineBpmService(_ciderApi);
+            _lyricsRepository = new LyricsRepository(_ciderApi);
             UnhandledException += delegate(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
             {
                 AppLogger.Error("WinUI UnhandledException: " + e.Message, e.Exception);
@@ -360,6 +364,12 @@ namespace DiffuseWindows
                 _settings.PreserveAfterPause != updated.PreserveAfterPause ||
                 _settings.BrightnessOffset != updated.BrightnessOffset;
 
+            // Picking Cider again lets a dismissed consent dialog show once more.
+            if (updated.LyricsProvider == LyricsProviders.Cider && _settings.LyricsProvider != LyricsProviders.Cider)
+            {
+                _ciderApi.AllowAuthRetry();
+            }
+
             string prevSource = _settings.BpmSource;
             bool wasLiveBeats = _settings.EnableLiveBeats;
             _settings = updated;
@@ -506,9 +516,10 @@ namespace DiffuseWindows
             string title = snap != null && snap.HasSession ? (snap.Title ?? "") : "";
             string artist = snap != null && snap.HasSession ? (snap.Artist ?? "") : "";
             string album = snap != null && snap.HasSession ? (snap.Album ?? "") : "";
+            string sourceApp = snap != null && snap.HasSession ? (snap.SourceApp ?? "") : "";
             long durationMs = snap != null && snap.DurationMs > 0 ? snap.DurationMs : _lastTimeline.DurationMs;
 
-            string key = enabled ? provider + "|" + artist + "|" + title + "|" + album : "";
+            string key = enabled ? provider + "|" + artist + "|" + title + "|" + album + "|" + sourceApp : "";
             if (key == _lyricsTrackKey) return;
             _lyricsTrackKey = key;
 
@@ -527,7 +538,8 @@ namespace DiffuseWindows
             try
             {
                 LyricsLookupResult result = await System.Threading.Tasks.Task.Run(
-                    () => _lyricsRepository.FetchAsync(title, artist, album, durationMs, provider, token));
+                    () => _lyricsRepository.FetchAsync(title, artist, album, durationMs, provider, sourceApp,
+                        status => { if (_lyricsTrackKey == key) UpdateLyricsStatus(status); }, token));
                 if (IsShuttingDown || token.IsCancellationRequested || _lyricsTrackKey != key) return;
 
                 if (result != null && result.IsSynced && result.Lines.Count > 0)
@@ -750,6 +762,7 @@ namespace DiffuseWindows
             try { _displayChangeDebounce?.Dispose(); } catch { }
             try { CancelOnlineBpmLookup(clearValue: false); _onlineBpmService.Dispose(); } catch { }
             try { CancelLyricsLookup(); _lyricsRepository.Dispose(); } catch { }
+            try { _ciderApi.Dispose(); } catch { }
             try { _mediaWatcher?.Dispose(); } catch { }
             try { _audioMonitor?.Dispose(); } catch { }
             try { _trayIcon?.Dispose(); } catch { }
