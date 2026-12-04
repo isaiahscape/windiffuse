@@ -289,11 +289,29 @@ namespace DiffuseWindows
         {
             D3D11DiffuseRenderer renderer = null;
             bool timerPeriodSet = false;
+            // Frame pacing must not depend on the system timer tick. Windows 11 does not
+            // guarantee timeBeginPeriod to a process with no visible top-level window, and
+            // with only the desktop in front Sleep() overslept by a whole tick: 45 fps with
+            // 30 ms gaps at a 60 fps limit. A high-resolution waitable timer (Windows 10
+            // 1803+) is exact either way.
+            IntPtr frameTimer = IntPtr.Zero;
 
             try
             {
                 Win32Interop.timeBeginPeriod(1);
                 timerPeriodSet = true;
+                try
+                {
+                    frameTimer = Win32Interop.CreateWaitableTimerExW(IntPtr.Zero, null,
+                        Win32Interop.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, Win32Interop.TIMER_ALL_ACCESS);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                }
+                if (frameTimer == IntPtr.Zero)
+                {
+                    AppLogger.Info("High-resolution frame timer unavailable; pacing frames with Sleep");
+                }
 
                 Win32Interop.RECT rect;
                 Win32Interop.GetClientRect(hwnd, out rect);
@@ -478,7 +496,19 @@ namespace DiffuseWindows
                         if (remainingTicks > 0)
                         {
                             double remainingMs = remainingTicks * 1000.0 / Stopwatch.Frequency;
-                            if (remainingMs > 2.5)
+                            if (frameTimer != IntPtr.Zero)
+                            {
+                                // Wake a little early and spin the rest.
+                                if (remainingMs > 1.0)
+                                {
+                                    long dueTime = -(long)((remainingMs - 0.6) * 10000.0); // relative, 100 ns units
+                                    if (Win32Interop.SetWaitableTimer(frameTimer, ref dueTime, 0, IntPtr.Zero, IntPtr.Zero, false))
+                                    {
+                                        Win32Interop.WaitForSingleObject(frameTimer, 100);
+                                    }
+                                }
+                            }
+                            else if (remainingMs > 2.5)
                             {
                                 Thread.Sleep((int)(remainingMs - 1.5));
                             }
@@ -500,6 +530,10 @@ namespace DiffuseWindows
                 if (renderer != null)
                 {
                     try { renderer.Dispose(); } catch { }
+                }
+                if (frameTimer != IntPtr.Zero)
+                {
+                    Win32Interop.CloseHandle(frameTimer);
                 }
                 if (timerPeriodSet)
                 {
