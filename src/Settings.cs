@@ -18,6 +18,12 @@ namespace DiffuseWindows
         [DataMember] public float Saturation = 1.0f;
         [DataMember] public string HdrMode = "auto";
         [DataMember] public float HdrIntensity = 1.6f;
+        /// <summary>Film grain strength, 0 = off.</summary>
+        [DataMember] public float GrainAmount = 0.0f;
+        /// <summary>Grain size in screen pixels.</summary>
+        [DataMember] public float GrainSize = 1.5f;
+        /// <summary>Animated grain flickers like film; static grain stays fixed on screen.</summary>
+        [DataMember] public bool GrainAnimated = true;
         [DataMember] public bool EnableLiveBeats = false;
         [DataMember] public float BeatStrength = 0.5f;
         [DataMember] public string BpmSource = "auto";
@@ -64,6 +70,9 @@ namespace DiffuseWindows
         [OnDeserializing]
         private void OnDeserializing(StreamingContext context)
         {
+            GrainAmount = 0.0f;
+            GrainSize = 1.5f;
+            GrainAnimated = true;
             LyricsProvider = "lyricsplus";
             WallpaperLyricsEnabled = false;
             WallpaperLyricsSize = 24f;
@@ -123,6 +132,8 @@ namespace DiffuseWindows
             BrightnessOffset = ClampFloat(BrightnessOffset, -1.0f, 1.0f);
             Saturation = ClampFloat(Saturation, 0.0f, 2.0f);
             HdrIntensity = ClampFloat(HdrIntensity, 0.5f, 3.5f);
+            GrainAmount = ClampFloat(GrainAmount, 0.0f, 1.0f);
+            GrainSize = ClampFloat(GrainSize, 1.0f, 4.0f);
             BeatStrength = ClampFloat(BeatStrength, 0.0f, 2.0f);
             if (WallpaperOpacity < 25) WallpaperOpacity = 25;
             if (WallpaperOpacity > 255) WallpaperOpacity = 255;

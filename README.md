@@ -35,6 +35,7 @@
   - Configurable **Wallpaper Opacity**, **Span all monitors**, **Pause on fullscreen app**, and **Start with Windows**.
 - **Direct3D 11 & DirectComposition Pipeline:**
   - Ports Diffuse's multi-pass shader pipeline, and configurable **FPS limit / VSync**.
+  - Optional **film grain** over the wallpaper with adjustable amount, grain size and animated or static grain.
 - **Windows Now Playing (SMTC) & Live Beats (WASAPI):**
   - Reads album art and playback state from Cider, Spotify, Apple Music, YouTube Music, VLC, etc., with optional 4-band WASAPI loopback FFT beat reactivity.
 - **Wallpaper Lyrics (off by default):**
