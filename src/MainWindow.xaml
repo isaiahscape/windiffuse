@@ -212,6 +212,35 @@
                             <Slider x:Name="OpacitySlider" Minimum="25" Maximum="255" StepFrequency="5" SnapsTo="StepValues" />
                         </StackPanel>
 
+                        <Grid ColumnSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2">
+                                <Grid>
+                                    <TextBlock Text="Grain" FontSize="12.5" />
+                                    <TextBlock x:Name="GrainAmountValueText" Text="Off" FontSize="12" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </Grid>
+                                <Slider x:Name="GrainAmountSlider" Minimum="0.00" Maximum="1.00" StepFrequency="0.05" SnapsTo="StepValues" />
+                            </StackPanel>
+                            <StackPanel x:Name="GrainSizePanel" Grid.Column="1" Spacing="2">
+                                <Grid>
+                                    <TextBlock Text="Grain size" FontSize="12.5" />
+                                    <TextBlock x:Name="GrainSizeValueText" Text="1.5 px" FontSize="12" HorizontalAlignment="Right" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </Grid>
+                                <Slider x:Name="GrainSizeSlider" Minimum="1.00" Maximum="4.00" StepFrequency="0.25" SnapsTo="StepValues" />
+                            </StackPanel>
+                        </Grid>
+
+                        <Grid x:Name="GrainAnimatedPanel">
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="Animated grain" />
+                                <TextBlock Text="Flickers like film; off keeps it still" FontSize="11.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="GrainAnimatedToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" />
+                        </Grid>
+
                         <Grid ColumnSpacing="10">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />

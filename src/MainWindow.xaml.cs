@@ -102,6 +102,8 @@ namespace DiffuseWindows
             SaturationSlider.ValueChanged += OnSliderValueChanged;
             HdrIntensitySlider.ValueChanged += OnSliderValueChanged;
             OpacitySlider.ValueChanged += OnSliderValueChanged;
+            GrainAmountSlider.ValueChanged += OnSliderValueChanged;
+            GrainSizeSlider.ValueChanged += OnSliderValueChanged;
             BeatStrengthSlider.ValueChanged += OnSliderValueChanged;
             LyricsSizeSlider.ValueChanged += OnSliderValueChanged;
             LyricsPositionSlider.ValueChanged += OnSliderValueChanged;
@@ -109,6 +111,7 @@ namespace DiffuseWindows
             LyricsGlowSlider.ValueChanged += OnSliderValueChanged;
             LyricsOffsetSlider.ValueChanged += OnSliderValueChanged;
 
+            GrainAnimatedToggle.Toggled += OnSettingControlChanged;
             LiveBeatsToggle.Toggled += OnSettingControlChanged;
             PreservePauseToggle.Toggled += OnSettingControlChanged;
             VSyncToggle.Toggled += OnSettingControlChanged;
@@ -498,6 +501,10 @@ namespace DiffuseWindows
                 bool hdrCustomizable = _settings.HdrMode != "off";
                 HdrIntensityPanel.Opacity = hdrCustomizable ? 1.0 : 0.45;
                 HdrIntensitySlider.IsEnabled = hdrCustomizable;
+                GrainAmountSlider.Value = _settings.GrainAmount;
+                GrainSizeSlider.Value = _settings.GrainSize;
+                GrainAnimatedToggle.IsOn = _settings.GrainAnimated;
+                ApplyGrainPanelState();
 
                 LiveBeatsToggle.IsOn = _settings.EnableLiveBeats;
                 BeatStrengthSlider.Value = _settings.BeatStrength;
@@ -554,12 +561,24 @@ namespace DiffuseWindows
             SaturationValueText.Text = string.Format("{0:0.00}x", SaturationSlider.Value);
             OpacityValueText.Text = string.Format("{0}%", (int)Math.Round(OpacitySlider.Value * 100.0 / 255.0));
             HdrIntensityValueText.Text = string.Format("{0:0.00}x", HdrIntensitySlider.Value);
+            GrainAmountValueText.Text = GrainAmountSlider.Value < 0.005 ? "Off" : string.Format("{0}%", (int)Math.Round(GrainAmountSlider.Value * 100.0));
+            GrainSizeValueText.Text = string.Format("{0:0.##} px", GrainSizeSlider.Value);
             BeatStrengthValueText.Text = string.Format("{0:0.00}", BeatStrengthSlider.Value);
             LyricsSizeValueText.Text = string.Format("{0:0}", LyricsSizeSlider.Value);
             LyricsPositionValueText.Text = string.Format("{0}%", (int)Math.Round(LyricsPositionSlider.Value * 100.0));
             LyricsOpacityValueText.Text = string.Format("{0}%", (int)Math.Round(LyricsOpacitySlider.Value * 100.0));
             LyricsOffsetValueText.Text = string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0}{1:0.00} s", LyricsOffsetSlider.Value > 0 ? "+" : "", LyricsOffsetSlider.Value / 1000.0);
             LyricsGlowValueText.Text = LyricsGlowSlider.Value < 0.005 ? "Off" : string.Format("{0}%", (int)Math.Round(LyricsGlowSlider.Value * 100.0));
+        }
+
+        /// <summary>Size and animation only matter while grain is on, so they dim when it is off.</summary>
+        private void ApplyGrainPanelState()
+        {
+            bool grainOn = _settings.GrainAmount > 0.005f;
+            GrainSizePanel.Opacity = grainOn ? 1.0 : 0.45;
+            GrainSizeSlider.IsEnabled = grainOn;
+            GrainAnimatedPanel.Opacity = grainOn ? 1.0 : 0.45;
+            GrainAnimatedToggle.IsEnabled = grainOn;
         }
 
         private void ApplyLyricsPanelState()
@@ -603,6 +622,11 @@ namespace DiffuseWindows
             bool hdrCustomizable = _settings.HdrMode != "off";
             HdrIntensityPanel.Opacity = hdrCustomizable ? 1.0 : 0.45;
             HdrIntensitySlider.IsEnabled = hdrCustomizable;
+
+            _settings.GrainAmount = (float)GrainAmountSlider.Value;
+            _settings.GrainSize = (float)GrainSizeSlider.Value;
+            _settings.GrainAnimated = GrainAnimatedToggle.IsOn;
+            ApplyGrainPanelState();
 
             _settings.EnableLiveBeats = LiveBeatsToggle.IsOn;
             _settings.BeatStrength = (float)BeatStrengthSlider.Value;

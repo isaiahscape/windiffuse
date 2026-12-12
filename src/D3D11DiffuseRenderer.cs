@@ -36,6 +36,10 @@ namespace DiffuseWindows
             public float HdrIntensity;
             public int OutputHdr;
             public int IsFinalPass;
+            public float GrainAmount;
+            public float GrainSize;
+            public float GrainOffsetX;
+            public float GrainOffsetY;
             public float Pad0;
             public float Pad1;
         }
@@ -83,6 +87,9 @@ cbuffer Params : register(b0) {
     float  u_hdrIntensity;
     int    u_outputHdr;
     int    u_isFinalPass;
+    float  u_grainAmount;
+    float  u_grainSize;
+    float2 u_grainOffset;
     float2 _pad;
 };
 struct PSIn {
@@ -99,6 +106,28 @@ float DitherHash(float2 p) {
     p3 += dot(p3, p3.yzx + 33.33);
     return frac((p3.x + p3.y) * p3.z);
 }
+// Zero-mean grain value in [-1, 1] for one grain cell. Two hashes summed give a triangular
+// distribution, which reads as film grain rather than the flat speckle of uniform noise.
+float GrainCell(float2 cell) {
+    return DitherHash(cell) + DitherHash(cell + 53.71) - 1.0;
+}
+// Grain is laid out on a grid of u_grainSize pixels and smoothly interpolated between cells, so
+// larger sizes give soft clumps instead of hard blocks. At size 1 the pixel centers land exactly
+// on the cells, so every pixel gets its own independent value.
+float FilmGrain(float2 pixel) {
+    float2 p = (pixel - 0.5) / max(u_grainSize, 1.0) + u_grainOffset;
+    float2 i = floor(p);
+    float2 f = frac(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = GrainCell(i);
+    float b = GrainCell(i + float2(1.0, 0.0));
+    float c = GrainCell(i + float2(0.0, 1.0));
+    float d = GrainCell(i + float2(1.0, 1.0));
+    float n = lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
+    // Interpolating between cells averages the noise down; restore the contrast it loses.
+    float2 w = u * u + (1.0 - u) * (1.0 - u);
+    return n * rsqrt(w.x * w.y);
+}
 float4 ApplyFinalOutput(float4 c, float2 pixel) {
     if (u_isFinalPass == 0) {
         return c;
@@ -106,6 +135,12 @@ float4 ApplyFinalOutput(float4 c, float2 pixel) {
     float3 rgb = max(c.rgb, 0.0);
     float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     rgb = max(0.0, lerp(float3(luma, luma, luma), rgb, u_saturation));
+    if (u_grainAmount > 0.0) {
+        // Luma-weighted like film: strongest in the midtones, eased off in deep shadows (where
+        // clipping at black would only lift the black level) and in the highlights.
+        float response = lerp(0.45, 1.0, smoothstep(0.0, 0.25, luma)) * lerp(1.0, 0.5, smoothstep(0.55, 1.0, luma));
+        rgb = max(0.0, rgb + FilmGrain(pixel) * u_grainAmount * response);
+    }
     if (u_outputHdr != 0) {
         float3 lin = SrgbToLinear(rgb);
         float linLuma = dot(lin, float3(0.2126, 0.7152, 0.0722));
@@ -312,6 +347,19 @@ float4 main(PSIn input) : SV_Target {
         private float _brightnessOffset = 0.0f;
         private bool _performanceMode;
 
+        // Film grain, applied in the final pass on top of the post-processing so it stays crisp.
+        // Animated grain re-seeds at a film-like rate instead of every frame, so it looks the
+        // same at any FPS limit and does not turn into fine shimmer at high refresh rates.
+        private const float GrainMaxStrength = 0.18f;
+        private const float GrainFramesPerSecond = 24.0f;
+        private float _grainAmount;
+        private float _grainSize = 1.5f;
+        private bool _grainAnimated = true;
+        private float _grainClock;
+        private float _grainOffsetX;
+        private float _grainOffsetY;
+        private readonly Random _grainRandom = new Random();
+
         private float _beatStrength = 1.0f;
         private float _currentBeat;
         private float _currentBeatGlow;
@@ -424,6 +472,14 @@ float4 main(PSIn input) : SV_Target {
             _brightnessOffset = settings.BrightnessOffset * 0.05f;
             _saturation = settings.Saturation;
             _hdrIntensity = settings.HdrIntensity;
+            _grainAmount = settings.GrainAmount * GrainMaxStrength;
+            _grainSize = settings.GrainSize;
+            _grainAnimated = settings.GrainAnimated;
+            if (!_grainAnimated)
+            {
+                _grainOffsetX = 0.0f;
+                _grainOffsetY = 0.0f;
+            }
             string nextHdrMode = string.IsNullOrEmpty(settings.HdrMode) ? "auto" : settings.HdrMode;
             bool hdrModeChanged = !string.Equals(_hdrMode, nextHdrMode, StringComparison.OrdinalIgnoreCase);
             _hdrMode = nextHdrMode;
@@ -605,6 +661,17 @@ float4 main(PSIn input) : SV_Target {
             float aspectRatio = (float)_width / (float)_height;
             int outputHdrFlag = _activeHdr ? 1 : 0;
             float finalBrightness = _brightnessOffset + _currentBeatGlow;
+            if (_grainAnimated && _grainAmount > 0.0f)
+            {
+                _grainClock += deltaSeconds;
+                if (_grainClock >= 1.0f / GrainFramesPerSecond)
+                {
+                    _grainClock = 0.0f;
+                    // Whole-cell offsets keep the grain grid aligned to the pixel grid.
+                    _grainOffsetX = _grainRandom.Next(0, 256);
+                    _grainOffsetY = _grainRandom.Next(0, 256);
+                }
+            }
             if (_postProcessingMode == "blur")
             {
                 var blurParams = new ShaderParams
@@ -616,7 +683,11 @@ float4 main(PSIn input) : SV_Target {
                     Saturation = _saturation,
                     HdrIntensity = _hdrIntensity,
                     OutputHdr = outputHdrFlag,
-                    IsFinalPass = 1
+                    IsFinalPass = 1,
+                    GrainAmount = _grainAmount,
+                    GrainSize = _grainSize,
+                    GrainOffsetX = _grainOffsetX,
+                    GrainOffsetY = _grainOffsetY
                 };
                 DrawPass(_backBufferRtv, _width, _height, _blurPs, _screenFbo.Srv, null, null, _samplerClamp, _samplerWrap, blurParams);
             }
@@ -629,7 +700,11 @@ float4 main(PSIn input) : SV_Target {
                     Saturation = _saturation,
                     HdrIntensity = _hdrIntensity,
                     OutputHdr = outputHdrFlag,
-                    IsFinalPass = 1
+                    IsFinalPass = 1,
+                    GrainAmount = _grainAmount,
+                    GrainSize = _grainSize,
+                    GrainOffsetX = _grainOffsetX,
+                    GrainOffsetY = _grainOffsetY
                 };
                 DrawPass(_backBufferRtv, _width, _height, _glassPs, _screenFbo.Srv, null, null, _samplerClamp, _samplerWrap, glassParams);
             }
@@ -641,7 +716,11 @@ float4 main(PSIn input) : SV_Target {
                     Saturation = _saturation,
                     HdrIntensity = _hdrIntensity,
                     OutputHdr = outputHdrFlag,
-                    IsFinalPass = 1
+                    IsFinalPass = 1,
+                    GrainAmount = _grainAmount,
+                    GrainSize = _grainSize,
+                    GrainOffsetX = _grainOffsetX,
+                    GrainOffsetY = _grainOffsetY
                 };
                 DrawPass(_backBufferRtv, _width, _height, _colorPs, _screenFbo.Srv, null, null, _samplerClamp, _samplerWrap, colorParams);
             }
