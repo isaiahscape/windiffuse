@@ -13,14 +13,20 @@ namespace DiffuseWindows
         private static readonly object ClassLock = new object();
         private static string _registeredClassName;
         private static Win32Interop.WndProcDelegate _staticWndProc;
+        // The window procedure is shared by every host, so it looks the host up by handle.
+        private static readonly Dictionary<IntPtr, WallpaperHostWindow> Instances = new Dictionary<IntPtr, WallpaperHostWindow>();
+        private static Icon _previewIconBig;
+        private static Icon _previewIconSmall;
 
         private readonly DisplayMonitorInfo _monitor;
         private readonly DispatcherQueue _uiDispatcher;
         private readonly Action _onAttached;
+        private readonly Action _onPreviewClosed;
         private AppSettings _settings;
         private IntPtr _hwnd;
         private IntPtr _hostParent;
         private bool _attachedToDesktop;
+        private bool _previewWindow;
 
         private Bitmap _pendingAlbumBitmap;
         private bool _hasPendingBitmap;
@@ -45,12 +51,13 @@ namespace DiffuseWindows
 
         public string AttachmentModeDescription { get; private set; }
 
-        public WallpaperHostWindow(DisplayMonitorInfo monitor, AppSettings settings, DispatcherQueue uiDispatcher, Action onAttached)
+        public WallpaperHostWindow(DisplayMonitorInfo monitor, AppSettings settings, DispatcherQueue uiDispatcher, Action onAttached, Action onPreviewClosed)
         {
             _monitor = monitor;
             _settings = settings.Clone();
             _uiDispatcher = uiDispatcher;
             _onAttached = onAttached;
+            _onPreviewClosed = onPreviewClosed;
             _currentProcessId = Process.GetCurrentProcess().Id;
             AttachmentModeDescription = "Initializing...";
 
@@ -77,6 +84,18 @@ namespace DiffuseWindows
                         Win32Interop.ValidateRect(hWnd, IntPtr.Zero);
                         return IntPtr.Zero;
                     }
+                    if (msg == Win32Interop.WM_CLOSE)
+                    {
+                        WallpaperHostWindow host;
+                        lock (ClassLock)
+                        {
+                            Instances.TryGetValue(hWnd, out host);
+                        }
+                        if (host != null && host.OnCloseRequested())
+                        {
+                            return IntPtr.Zero;
+                        }
+                    }
                     return Win32Interop.DefWindowProc(hWnd, msg, wParam, lParam);
                 };
 
@@ -97,7 +116,11 @@ namespace DiffuseWindows
         private void CreateHostHwnd()
         {
             Rectangle bounds = _monitor.Bounds;
-            uint style = Win32Interop.WS_POPUP | Win32Interop.WS_VISIBLE | Win32Interop.WS_CLIPSIBLINGS | Win32Interop.WS_CLIPCHILDREN;
+            // A preview window starts hidden and is shown once it has its frame and size, so it
+            // does not flash up as a bare full-screen rectangle first.
+            bool startVisible = _settings.AttachToDesktop;
+            uint style = Win32Interop.WS_POPUP | Win32Interop.WS_CLIPSIBLINGS | Win32Interop.WS_CLIPCHILDREN;
+            if (startVisible) style |= Win32Interop.WS_VISIBLE;
             int exStyle = Win32Interop.WS_EX_TOOLWINDOW | Win32Interop.WS_EX_NOACTIVATE;
 
             _hwnd = Win32Interop.CreateWindowEx(
@@ -120,8 +143,16 @@ namespace DiffuseWindows
                 throw new InvalidOperationException("CreateWindowEx failed for WallpaperHostWindow.");
             }
 
-            // Ensure DWM creates the window surface before SetParent moves it into Progman/WorkerW.
-            Win32Interop.ShowWindow(_hwnd, 8);
+            lock (ClassLock)
+            {
+                Instances[_hwnd] = this;
+            }
+
+            if (startVisible)
+            {
+                // Ensure DWM creates the window surface before SetParent moves it into Progman/WorkerW.
+                Win32Interop.ShowWindow(_hwnd, 8);
+            }
         }
 
         public void AttachOrConfigureWindow()
@@ -131,9 +162,23 @@ namespace DiffuseWindows
             byte opacity = (byte)_settings.WallpaperOpacity;
             if (_settings.AttachToDesktop)
             {
+                if (_previewWindow)
+                {
+                    // Take the preview window's frame and taskbar button off again before it
+                    // becomes a child of the desktop.
+                    long style = Win32Interop.GetWindowLongPtr(_hwnd, Win32Interop.GWL_STYLE).ToInt64();
+                    style = (style & ~((long)Win32Interop.WS_OVERLAPPEDWINDOW)) | Win32Interop.WS_POPUP;
+                    Win32Interop.SetWindowLongPtr(_hwnd, Win32Interop.GWL_STYLE, new IntPtr(style));
+
+                    long exStyle = Win32Interop.GetWindowLongPtr(_hwnd, Win32Interop.GWL_EXSTYLE).ToInt64();
+                    exStyle = (exStyle & ~((long)Win32Interop.WS_EX_APPWINDOW)) | Win32Interop.WS_EX_TOOLWINDOW | Win32Interop.WS_EX_NOACTIVATE;
+                    Win32Interop.SetWindowLongPtr(_hwnd, Win32Interop.GWL_EXSTYLE, new IntPtr(exStyle));
+                }
+
                 DesktopWallpaperHost.AttachResult res = DesktopWallpaperHost.Attach(_hwnd, _monitor.Bounds, opacity);
                 _attachedToDesktop = res.Attached;
                 _hostParent = res.HostParent;
+                _previewWindow = false;
                 AttachmentModeDescription = res.ModeDescription;
             }
             else
@@ -142,29 +187,124 @@ namespace DiffuseWindows
                 _attachedToDesktop = false;
                 _hostParent = IntPtr.Zero;
 
-                long style = Win32Interop.GetWindowLongPtr(_hwnd, Win32Interop.GWL_STYLE).ToInt64();
-                style = (style & ~((long)Win32Interop.WS_CHILD)) | Win32Interop.WS_POPUP | Win32Interop.WS_VISIBLE;
-                Win32Interop.SetWindowLongPtr(_hwnd, Win32Interop.GWL_STYLE, new IntPtr(style));
-
-                long exStyle = Win32Interop.GetWindowLongPtr(_hwnd, Win32Interop.GWL_EXSTYLE).ToInt64();
-                exStyle &= ~((long)Win32Interop.WS_EX_TRANSPARENT);
-                Win32Interop.SetWindowLongPtr(_hwnd, Win32Interop.GWL_EXSTYLE, new IntPtr(exStyle));
-
-                Rectangle work = _monitor.WorkingArea;
-                int w = Math.Min(960, Math.Max(320, work.Width - 120));
-                int h = Math.Min(600, Math.Max(240, work.Height - 100));
-                int x = work.Left + (work.Width - w) / 2;
-                int y = work.Top + (work.Height - h) / 2;
-
-                Win32Interop.SetWindowPos(
-                    _hwnd,
-                    Win32Interop.HWND_BOTTOM,
-                    x, y, w, h,
-                    Win32Interop.SWP_NOACTIVATE | Win32Interop.SWP_FRAMECHANGED | Win32Interop.SWP_SHOWWINDOW
-                );
+                ConfigurePreviewWindow();
                 DesktopWallpaperHost.ApplyOpacity(_hwnd, opacity, IntPtr.Zero);
                 AttachmentModeDescription = "Preview Window";
             }
+        }
+
+        /// <summary>
+        /// With "Attach behind desktop icons" off the wallpaper runs in an ordinary window: title
+        /// bar, resizable, on the taskbar, and closable. Closing it goes back to the desktop.
+        /// </summary>
+        private void ConfigurePreviewWindow()
+        {
+            bool firstTime = !_previewWindow;
+            _previewWindow = true;
+
+            long style = Win32Interop.GetWindowLongPtr(_hwnd, Win32Interop.GWL_STYLE).ToInt64();
+            style = (style & ~((long)Win32Interop.WS_CHILD | (long)Win32Interop.WS_POPUP))
+                | Win32Interop.WS_OVERLAPPEDWINDOW | Win32Interop.WS_CLIPSIBLINGS | Win32Interop.WS_CLIPCHILDREN;
+            Win32Interop.SetWindowLongPtr(_hwnd, Win32Interop.GWL_STYLE, new IntPtr(style));
+
+            long exStyle = Win32Interop.GetWindowLongPtr(_hwnd, Win32Interop.GWL_EXSTYLE).ToInt64();
+            exStyle = (exStyle & ~((long)Win32Interop.WS_EX_TRANSPARENT | Win32Interop.WS_EX_TOOLWINDOW | Win32Interop.WS_EX_NOACTIVATE))
+                | Win32Interop.WS_EX_APPWINDOW;
+            Win32Interop.SetWindowLongPtr(_hwnd, Win32Interop.GWL_EXSTYLE, new IntPtr(exStyle));
+
+            if (!firstTime)
+            {
+                // Already a preview window (the Re-attach button): bring it back into view where
+                // the user left it instead of re-centering it.
+                if (Win32Interop.IsIconic(_hwnd))
+                {
+                    Win32Interop.ShowWindow(_hwnd, Win32Interop.SW_SHOWNOACTIVATE);
+                }
+                Win32Interop.SetWindowPos(
+                    _hwnd,
+                    Win32Interop.HWND_TOP,
+                    0, 0, 0, 0,
+                    Win32Interop.SWP_NOMOVE | Win32Interop.SWP_NOSIZE | Win32Interop.SWP_NOACTIVATE | Win32Interop.SWP_FRAMECHANGED | Win32Interop.SWP_SHOWWINDOW
+                );
+                return;
+            }
+
+            Win32Interop.SetWindowText(_hwnd, "Diffuse Preview");
+
+            EnsurePreviewIcons();
+            if (_previewIconBig != null && _previewIconSmall != null)
+            {
+                Win32Interop.SendMessage(_hwnd, Win32Interop.WM_SETICON, new IntPtr(Win32Interop.ICON_BIG), _previewIconBig.Handle);
+                Win32Interop.SendMessage(_hwnd, Win32Interop.WM_SETICON, new IntPtr(Win32Interop.ICON_SMALL), _previewIconSmall.Handle);
+            }
+
+            try
+            {
+                // Win32 title bars stay light unless asked, even when Windows is in dark mode.
+                int dark = Microsoft.UI.Xaml.Application.Current.RequestedTheme == Microsoft.UI.Xaml.ApplicationTheme.Dark ? 1 : 0;
+                Win32Interop.DwmSetWindowAttribute(_hwnd, Win32Interop.DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+            }
+            catch
+            {
+            }
+
+            uint dpi = Win32Interop.GetDpiForWindow(_hwnd);
+            double scale = dpi > 0 ? dpi / 96.0 : 1.0;
+            Rectangle work = _monitor.WorkingArea;
+            int w = Math.Min((int)(960 * scale), Math.Max(320, work.Width - 120));
+            int h = Math.Min((int)(600 * scale), Math.Max(240, work.Height - 100));
+            int x = work.Left + (work.Width - w) / 2;
+            int y = work.Top + (work.Height - h) / 2;
+
+            // Not activated: taking focus would dismiss the settings flyout the switch lives in.
+            Win32Interop.SetWindowPos(
+                _hwnd,
+                Win32Interop.HWND_TOP,
+                x, y, w, h,
+                Win32Interop.SWP_NOACTIVATE | Win32Interop.SWP_FRAMECHANGED | Win32Interop.SWP_SHOWWINDOW
+            );
+        }
+
+        /// <summary>
+        /// The exe carries no icon resource, so the title bar and taskbar icon come from the icon
+        /// file shipped in assets. Kept for the life of the process: the window only borrows the handles.
+        /// </summary>
+        private static void EnsurePreviewIcons()
+        {
+            if (_previewIconBig != null) return;
+            try
+            {
+                string path = System.IO.Path.Combine(AssetPaths.AssetsRoot, "diffuse.ico");
+                if (System.IO.File.Exists(path))
+                {
+                    _previewIconSmall = new Icon(path, 16, 16);
+                    _previewIconBig = new Icon(path, 32, 32);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Loading the preview window icon failed", ex);
+            }
+        }
+
+        /// <summary>
+        /// Runs on the UI thread from the window procedure. Returns true when the close was
+        /// handled, so the window is not destroyed under the render thread.
+        /// </summary>
+        private bool OnCloseRequested()
+        {
+            if (!_previewWindow) return false;
+
+            // Deferred: the handler rebuilds the hosts, which destroys this window, and that
+            // must not happen while its own WM_CLOSE is still being processed.
+            if (_uiDispatcher != null && _onPreviewClosed != null)
+            {
+                _uiDispatcher.TryEnqueue(delegate
+                {
+                    if (!_disposed) _onPreviewClosed();
+                });
+            }
+            return true;
         }
 
         public void SetGloballyPaused(bool paused)
@@ -566,6 +706,10 @@ namespace DiffuseWindows
 
             if (_hwnd != IntPtr.Zero)
             {
+                lock (ClassLock)
+                {
+                    Instances.Remove(_hwnd);
+                }
                 Win32Interop.DestroyWindow(_hwnd);
                 _hwnd = IntPtr.Zero;
             }

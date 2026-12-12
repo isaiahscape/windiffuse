@@ -292,6 +292,14 @@ namespace DiffuseWindows
                                 {
                                     _mainWindow.UpdateDesktopMode(_hosts[0].AttachmentModeDescription);
                                 }
+                            },
+                            delegate
+                            {
+                                // Closing the preview window puts the wallpaper back on the desktop.
+                                if (!IsShuttingDown && _mainWindow != null)
+                                {
+                                    _mainWindow.SetAttachToDesktop(true);
+                                }
                             }
                         );
                         host.SetGloballyPaused(_globallyPaused);

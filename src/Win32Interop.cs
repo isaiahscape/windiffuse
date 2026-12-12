@@ -14,12 +14,19 @@ namespace DiffuseWindows
         public const int WS_CLIPSIBLINGS = 0x04000000;
         public const int WS_CLIPCHILDREN = 0x02000000;
         public const uint WS_POPUP = 0x80000000;
+        public const int WS_OVERLAPPEDWINDOW = 0x00CF0000;
 
         public const int WS_EX_TOOLWINDOW = 0x00000080;
         public const int WS_EX_TRANSPARENT = 0x00000020;
         public const int WS_EX_LAYERED = 0x00080000;
         public const int WS_EX_NOACTIVATE = 0x08000000;
         public const int WS_EX_NOREDIRECTIONBITMAP = 0x00200000;
+        public const int WS_EX_APPWINDOW = 0x00040000;
+
+        public const int SW_SHOWNOACTIVATE = 4;
+        public const uint WM_SETICON = 0x0080;
+        public const int ICON_SMALL = 0;
+        public const int ICON_BIG = 1;
 
         public const uint CS_OWNDC = 0x0020;
 
@@ -45,6 +52,7 @@ namespace DiffuseWindows
         public const uint LWA_ALPHA = 0x00000002;
         public const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
         public const int DWMWA_CLOAKED = 14;
+        public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
         public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
         public const int DWMWCP_ROUND = 2;
 
@@ -75,6 +83,7 @@ namespace DiffuseWindows
         public const uint TPM_RETURNCMD = 0x0100;
         public const uint TPM_NONOTIFY = 0x0080;
 
+        public static readonly IntPtr HWND_TOP = IntPtr.Zero;
         public static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
         public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
 
@@ -222,6 +231,12 @@ namespace DiffuseWindows
 
         [DllImport("user32.dll")]
         public static extern bool ValidateRect(IntPtr hWnd, IntPtr lpRect);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern bool SetWindowText(IntPtr hWnd, string lpString);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hWnd);

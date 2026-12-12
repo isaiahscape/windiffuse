@@ -540,7 +540,10 @@
                         </Grid>
 
                         <Grid>
-                            <TextBlock Text="Attach behind desktop icons" VerticalAlignment="Center" />
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="Attach behind desktop icons" />
+                                <TextBlock Text="Off shows the wallpaper in a preview window" FontSize="11.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
                             <ToggleSwitch x:Name="AttachDesktopToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" />
                         </Grid>
 

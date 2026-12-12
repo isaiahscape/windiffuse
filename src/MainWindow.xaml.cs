@@ -679,6 +679,22 @@ namespace DiffuseWindows
             _onSettingsChanged(_settings.Clone());
         }
 
+        /// <summary>Flips "Attach behind desktop icons" from outside the flyout and applies it.</summary>
+        public void SetAttachToDesktop(bool attach)
+        {
+            if (AttachDesktopToggle.IsOn == attach) return;
+            _suppressEvents = true;
+            try
+            {
+                AttachDesktopToggle.IsOn = attach;
+            }
+            finally
+            {
+                _suppressEvents = false;
+            }
+            EmitSettings();
+        }
+
         private void OnSliderValueChanged(object sender, RangeBaseValueChangedEventArgs e)
         {
             EmitSettings();
